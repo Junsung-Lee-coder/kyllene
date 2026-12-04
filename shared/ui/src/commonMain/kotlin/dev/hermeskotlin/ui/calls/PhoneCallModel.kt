@@ -1,5 +1,6 @@
 package dev.hermeskotlin.ui.calls
 
+import dev.hermeskotlin.ui.voice.LatestVoiceReplies
 import dev.hermeskotlin.core.voice.LiveTranscripts
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -69,8 +70,13 @@ class PhoneCallModel(
     deviceLock: DeviceLock,
     /** Live call transcripts kept on the phone (LiveTranscripts). */
     liveTranscripts: LiveTranscripts? = null,
+    /** A call's voice requests are the latest input too, arming nothing ([LatestVoiceReplies]). */
+    latestVoiceReplies: LatestVoiceReplies? = null,
 ) : ViewModel() {
-    val voice = VoiceController(audio, recorder, player, viewModelScope, appScope, keepAlive, liveCalls = liveCalls, deviceLock = deviceLock, liveTranscripts = liveTranscripts)
+    val voice = VoiceController(
+        audio, recorder, player, viewModelScope, appScope, keepAlive, liveCalls = liveCalls, deviceLock = deviceLock,
+        liveTranscripts = liveTranscripts, latestVoiceReplies = latestVoiceReplies,
+    )
 
     private val _state = MutableStateFlow<PhoneCallState?>(null)
     val state: StateFlow<PhoneCallState?> = _state.asStateFlow()

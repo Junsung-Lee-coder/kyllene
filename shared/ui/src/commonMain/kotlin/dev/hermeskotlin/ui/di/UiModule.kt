@@ -1,5 +1,7 @@
 package dev.hermeskotlin.ui.di
 
+import dev.hermeskotlin.core.auth.VerifiedAccounts
+import dev.hermeskotlin.ui.voice.LatestVoiceReplies
 import dev.hermeskotlin.core.di.coreModule
 import dev.hermeskotlin.core.di.platformModule
 import dev.hermeskotlin.core.voice.DeviceLock
@@ -60,6 +62,7 @@ val uiModule = module {
             nextPromptApi = get(),
             readAloudKeepAlive = getOrNull(),
             liveTranscripts = getOrNull(),
+            latestVoiceReplies = getOrNull(),
         )
     }
     // A chat in a window of its own (the desktop's Open in new window), with the host it's handed: the app's one
@@ -76,7 +79,13 @@ val uiModule = module {
             nextPromptApi = get(),
             readAloudKeepAlive = getOrNull(),
             liveTranscripts = getOrNull(),
+            latestVoiceReplies = getOrNull(),
         )
+    }
+    // One for the app: reads a Talk request's later finals while it's the latest input.
+    single {
+        val accounts = get<VerifiedAccounts>()
+        LatestVoiceReplies(get(), get(), get(), account = { accounts.owner(it) })
     }
     viewModelOf(::SettingsViewModel)
     single { ReplySpeakerSource() }

@@ -8,6 +8,7 @@ import dev.hermeskotlin.core.wear.WatchOutbox
 import dev.hermeskotlin.core.wear.WatchRelay
 import dev.hermeskotlin.ui.voice.CatalogueWatchCallWords
 import dev.hermeskotlin.ui.voice.WatchCalls
+import dev.hermeskotlin.ui.voice.LatestVoiceReplies
 import dev.hermeskotlin.ui.calls.PhoneCallModel
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.dsl.viewModel
@@ -27,11 +28,14 @@ val wearModule = module {
     single<WatchOutbox> { RoutingOutbox(get(wearOsOutbox), get()) }
     single { PebbleRequests(get(), get(), get(), get(), get()) }
     single { PebbleRinger(androidContext(), get(), get(), get(), get()) }
-    single { WatchRelay(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), CatalogueWatchCallWords) }
+    single {
+        val latest = get<LatestVoiceReplies>()
+        WatchRelay(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), CatalogueWatchCallWords) { latest.otherInput() }
+    }
     // The watch's live calls are kept with the phone's (LiveTranscripts).
     single { WatchCalls(get(), get(), get(), get(), get(), transcripts = get()) }
     single { WearRequests(get(), get()) }
     // A call for an answer picked up on the phone holds its chat as a call from the watch does.
     // Spelled out, for the live transcripts it keeps.
-    viewModel { PhoneCallModel(get(), get(), get(), get(), get(), get(), get(), get(), get(), liveTranscripts = get()) }
+    viewModel { PhoneCallModel(get(), get(), get(), get(), get(), get(), get(), get(), get(), liveTranscripts = get(), latestVoiceReplies = get()) }
 }

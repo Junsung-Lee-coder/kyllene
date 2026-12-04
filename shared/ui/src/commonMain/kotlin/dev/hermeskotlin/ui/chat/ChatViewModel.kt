@@ -69,6 +69,7 @@ import dev.hermeskotlin.core.voice.VoiceRecorder
 import dev.hermeskotlin.core.voice.DeviceDictation
 import dev.hermeskotlin.core.voice.DeviceLock
 import dev.hermeskotlin.ui.voice.VoiceController
+import dev.hermeskotlin.ui.voice.LatestVoiceReplies
 import dev.hermeskotlin.ui.voice.VoiceMode
 import dev.hermeskotlin.ui.voice.phoneVoiceMode
 import dev.hermeskotlin.ui.isDesktop
@@ -263,6 +264,8 @@ class ChatViewModel(
     readAloudKeepAlive: ReadAloudKeepAlive? = null,
     /** Live call transcripts kept on the phone; none where the platform keeps none. */
     liveTranscripts: LiveTranscripts? = null,
+    /** Reads a voice request's later finals while it's the latest input; text sent here is the latest input then. */
+    private val latestVoiceReplies: LatestVoiceReplies? = null,
 ) : ViewModel(), ChatActions {
 
     /** Dictation, voice chat and Read aloud for the open chat. */
@@ -274,6 +277,7 @@ class ChatViewModel(
         readAloudVoices = readAloudVoices ?: InMemoryReadAloudVoices(),
         readAloudKeepAlive = readAloudKeepAlive,
         liveTranscripts = liveTranscripts,
+        latestVoiceReplies = latestVoiceReplies,
     )
 
     /** The profile's pet and its gallery. */
@@ -1108,6 +1112,8 @@ class ChatViewModel(
         // One tap asks right away, unless it would sweep up a message being put together.
         if (idle && _comments.value.isEmpty() && composer.text.isBlank() && _attachments.value.isEmpty()) {
             val comment = newComment(++lastCommentId, source, anchor, note = EXPLAIN_NOTE)
+            // A prompt the person sends by hand, not by voice.
+            textSent()
             viewModelScope.launch {
                 if (chat.submit(formatReview(listOf(comment), ""), emptyList(), queue = false) == SendOutcome.NotSent) {
                     _comments.update { listOf(comment) + it }
@@ -1384,6 +1390,7 @@ class ChatViewModel(
         val comments = _comments.value
         if (text.isBlank() && attachments.isEmpty() && comments.isEmpty()) return
         _editing.value?.let { key ->
+            textSent()
             return if (_editingQueued.value) sendQueuedEdit(chat, key, text, comments) else sendEdit(chat, key, text, comments)
         }
         val command = SlashCommand.parse(text.trim()).takeIf { attachments.isEmpty() }
@@ -1395,6 +1402,8 @@ class ChatViewModel(
             runCommand(chat, command)
             return
         }
+        // A message typed and sent (a slash command isn't one).
+        textSent()
         composer.clearText()
         _attachments.value = emptyList()
         _comments.value = emptyList()
@@ -1425,6 +1434,8 @@ class ChatViewModel(
     override fun sendPrompt(text: String) {
         val chat = session.value ?: return
         if (text.isBlank()) return
+        // A prompt picked and sent is text too.
+        textSent()
         val running = sendModeFor(state.value.running, null, settings.settings.value?.runningSend, withAttachments = false)
         viewModelScope.launch {
             val outcome = when (running) {
@@ -1617,7 +1628,18 @@ class ChatViewModel(
 
     override fun answer(request: InputRequest, result: JsonObject) {
         val chat = session.value ?: return
+        // An answer given in the chat (a clarification, a secret, a code) is text input; an approval tap isn't a message.
+        if (request !is InputRequest.Approval) textSent()
         viewModelScope.launch { chat.answer(request, result) }
+    }
+
+    /**
+     * The person is sending text: it's the latest input, so no reply to an earlier voice request starts being read
+     * automatically ([LatestVoiceReplies]). Taken as it goes, whether or not the gateway takes it. Only sending counts,
+     * never a draft, opening, reading or reconnecting a chat, nor the gateway's events.
+     */
+    private fun textSent() {
+        latestVoiceReplies?.textInput()
     }
 
     override fun checkDelivery(key: String) {
