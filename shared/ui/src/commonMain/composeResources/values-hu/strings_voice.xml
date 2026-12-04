@@ -92,4 +92,7 @@
     <!-- Earphones lost or unusable in a voice chat or Talk. -->
     <string name="voice_error_headset_lost">A fülhallgató lecsatlakozott, ezért a hangcsevegés leállt, ahelyett hogy a telefon hangszóróján folytatódott volna.</string>
     <string name="voice_error_headset_mic_unavailable">A fülhallgató mikrofonja itt nem használható, ezért a telefon mikrofonja figyel.</string>
+    <!-- Fork: background results read aloud -->
+    <string name="settings_read_background_results">Háttéreredmények felolvasása</string>
+    <string name="settings_read_background_results_detail">Ha a legutóbbi kérésedet hanggal küldted, a csevegésébe később maguktól érkező eredményeket, például egy emlékeztetőt, egyszer felolvassa az a telefon vagy fülhallgató, amely egy választ is felolvasna. Bármelyik csevegésben küldött szöveg elnémítja őket, amíg újra nem beszélsz.</string>
 </resources>

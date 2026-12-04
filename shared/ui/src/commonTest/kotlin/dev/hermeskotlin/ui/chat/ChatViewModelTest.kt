@@ -185,7 +185,7 @@ class ChatViewModelTest {
      */
     @Test
     fun aDraftOrAnotherChatOpenedLeavesTheVoiceRequestTheLatestInputUntilTextIsSent() = runTest(dispatcher) {
-        val reader = LatestVoiceReplies(AudioApi(createHttpClient(MockEngine { respond("{}") }, PersistentCookiesStorage(InMemoryKeyValueStore()))), NoPlayer, scope)
+        val reader = LatestVoiceReplies(AudioApi(createHttpClient(MockEngine { respond("{}") }, PersistentCookiesStorage(InMemoryKeyValueStore()))), NoPlayer, scope, enabled = { true })
         val (vm, _) = viewModel(latestVoiceReplies = reader)
         connection.start(gateway.gatewayUrl)
         vm.connectionState.first { it is ConnectionState.Connected }
@@ -210,7 +210,7 @@ class ChatViewModelTest {
     /** A picked prompt and a typed answer are text taken for sending; an approval tap isn't a message. */
     @Test
     fun aPickedPromptAndATypedAnswerAreTextAndAnApprovalTapIsNot() = runTest(dispatcher) {
-        val reader = LatestVoiceReplies(AudioApi(createHttpClient(MockEngine { respond("{}") }, PersistentCookiesStorage(InMemoryKeyValueStore()))), NoPlayer, scope)
+        val reader = LatestVoiceReplies(AudioApi(createHttpClient(MockEngine { respond("{}") }, PersistentCookiesStorage(InMemoryKeyValueStore()))), NoPlayer, scope, enabled = { true })
         val (vm, _) = viewModel(latestVoiceReplies = reader)
         connection.start(gateway.gatewayUrl)
         vm.connectionState.first { it is ConnectionState.Connected }
@@ -314,8 +314,8 @@ class ChatViewModelTest {
         readState: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData? = { null },
         authority: Boolean = false,
         runningSend: RunningSend = RunningSend.Steer,
-        answer: (String) -> String? = { null },
         latestVoiceReplies: LatestVoiceReplies? = null,
+        answer: (String) -> String? = { null },
     ): Pair<ChatViewModel, ChatHost> {
         val cookies = PersistentCookiesStorage(InMemoryKeyValueStore())
         // On the test dispatcher, so no request is still finishing on another thread when a test ends.

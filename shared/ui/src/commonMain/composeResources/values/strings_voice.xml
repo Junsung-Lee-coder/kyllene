@@ -98,4 +98,7 @@
     <!-- Earphones lost or unusable in a voice chat or Talk. -->
     <string name="voice_error_headset_lost">Your earphones disconnected, so the voice chat stopped instead of playing on the phone's speaker.</string>
     <string name="voice_error_headset_mic_unavailable">Your earphones' microphone can't be used here, so the phone's microphone is listening.</string>
+    <!-- Fork: background results read aloud -->
+    <string name="settings_read_background_results">Read background results aloud</string>
+    <string name="settings_read_background_results_detail">When your latest request was spoken, later results that arrive on their own in its chat, such as a reminder, are read aloud once on the phone or earphones that would read a reply. Text you send in any chat keeps them quiet until you speak again.</string>
 </resources>

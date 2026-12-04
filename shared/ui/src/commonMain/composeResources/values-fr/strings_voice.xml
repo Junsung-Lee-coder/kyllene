@@ -92,4 +92,7 @@
     <!-- Earphones lost or unusable in a voice chat or Talk. -->
     <string name="voice_error_headset_lost">Vos écouteurs se sont déconnectés : le chat vocal s'est arrêté au lieu de continuer sur le haut-parleur du téléphone.</string>
     <string name="voice_error_headset_mic_unavailable">Le micro de vos écouteurs ne peut pas être utilisé ici : c'est le micro du téléphone qui écoute.</string>
+    <!-- Fork: background results read aloud -->
+    <string name="settings_read_background_results">Lire à voix haute les résultats en arrière-plan</string>
+    <string name="settings_read_background_results_detail">Quand votre dernière demande était vocale, les résultats qui arrivent ensuite d'eux-mêmes dans sa discussion, comme un rappel, sont lus une fois sur le téléphone ou les écouteurs qui liraient une réponse. Un texte envoyé dans n'importe quelle discussion les garde silencieux jusqu'à ce que vous parliez à nouveau.</string>
 </resources>

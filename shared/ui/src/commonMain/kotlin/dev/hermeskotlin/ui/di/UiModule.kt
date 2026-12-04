@@ -1,6 +1,7 @@
 package dev.hermeskotlin.ui.di
 
 import dev.hermeskotlin.core.auth.VerifiedAccounts
+import dev.hermeskotlin.core.settings.SettingsStore
 import dev.hermeskotlin.ui.voice.LatestVoiceReplies
 import dev.hermeskotlin.core.di.coreModule
 import dev.hermeskotlin.core.di.platformModule
@@ -82,10 +83,15 @@ val uiModule = module {
             latestVoiceReplies = getOrNull(),
         )
     }
-    // One for the app: reads a Talk request's later finals while it's the latest input.
+    // One for the app: reads a Talk request's later finals while it's the latest input, once the person turns it on.
     single {
         val accounts = get<VerifiedAccounts>()
-        LatestVoiceReplies(get(), get(), get(), account = { accounts.owner(it) })
+        val settings = get<SettingsStore>().settings
+        LatestVoiceReplies(
+            get(), get(), get(),
+            enabled = { settings.value?.readBackgroundCompletions == true },
+            account = { accounts.owner(it) },
+        )
     }
     viewModelOf(::SettingsViewModel)
     single { ReplySpeakerSource() }

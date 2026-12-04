@@ -25,7 +25,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Reads aloud, once each, the later finals of the chat the latest input went to, when that input was a Talk request
+ * Only while the person turned it on ([enabled]; off by default). Reads aloud, once each, the later finals of the chat the latest input went to, when that input was a Talk request
  * (Phone Live off; [VoiceController] arms it, and counts any other voice chat's request as a newer input only):
  * a turn the gateway starts in that chat on its own (a background process or delegation finishing) and a scheduled
  * job's result the gateway writes into it as a note ([ChatSession.LaterTurn]). "Remind me in 15 minutes" is answered
@@ -50,6 +50,11 @@ class LatestVoiceReplies(
     private val audio: AudioApi,
     private val player: SpeechPlayer,
     private val appScope: CoroutineScope,
+    /**
+     * The person's opt-in (Settings › Voice › Read background results aloud, off by default): off, nothing is armed or
+     * read, and a reading due or under way starts no further clip.
+     */
+    private val enabled: () -> Boolean,
     /** The gateway's verified account; a reply is never read once it isn't the one that asked. */
     private val account: suspend (GatewayUrl) -> String? = { null },
     /** How long a due reading waits for another voice to let go of the media. */
@@ -117,7 +122,7 @@ class LatestVoiceReplies(
      */
     suspend fun follow(chat: ChatSession, gateway: GatewayUrl, profile: String?, ticket: Ticket) {
         chat.state.value.storedSessionId ?: return
-        if (!isLatest(ticket)) return
+        if (!enabled() || !isLatest(ticket)) return
         val current = slot.load()
         if (current != null && current.chat === chat && current.ticket === ticket) return
         val entry = Armed(chat, gateway, profile, ticket, accountOf(gateway))
@@ -159,9 +164,9 @@ class LatestVoiceReplies(
     private suspend fun accountOf(gateway: GatewayUrl): String? =
         try { account(gateway) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
 
-    /** Still the latest input's chat, on the account that asked. */
+    /** Still turned on, the latest input's chat, on the account that asked. */
     private suspend fun mayRead(entry: Armed): Boolean =
-        slot.load() === entry && isLatest(entry.ticket) && accountOf(entry.gateway) == entry.account
+        enabled() && slot.load() === entry && isLatest(entry.ticket) && accountOf(entry.gateway) == entry.account
 
     private suspend fun read(entry: Armed, body: String): Outcome {
         if (!mayRead(entry)) return Outcome.Silenced

@@ -36,6 +36,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import dev.hermeskotlin.core.settings.AppSettings
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -94,6 +95,8 @@ class LatestVoiceRepliesTest {
     )
 
     private var account = "acct-A"
+    /** The person's opt-in (Settings › Voice › Read background results aloud); these tests turn it on unless they say. */
+    @kotlin.concurrent.Volatile private var enabled = true
     private val outcomes = MutableStateFlow<List<LatestVoiceReplies.Outcome>>(emptyList())
 
     private suspend fun TestScope.rig(history: String? = null, held: Boolean = false): Rig {
@@ -106,7 +109,7 @@ class LatestVoiceRepliesTest {
         backgroundScope.coroutineContext[Job]!!.invokeOnCompletion { readerScope.cancel() }
         val speech = if (held) HeldSpeech() else null
         val readerPlayer = Player()
-        val reader = LatestVoiceReplies(speech?.audio ?: gateway.audio, readerPlayer, readerScope, account = { account },
+        val reader = LatestVoiceReplies(speech?.audio ?: gateway.audio, readerPlayer, readerScope, enabled = { enabled }, account = { account },
             onOutcome = { outcomes.value = outcomes.value + it })
         val voice = VoiceController(
             gateway.audio, Recorder(), Player(), backgroundScope, backgroundScope, keepAlive = KeepAlive(),
@@ -279,6 +282,38 @@ class LatestVoiceRepliesTest {
         assertEquals(LatestVoiceReplies.Outcome.Phone, outcome(before + 1).last())
         assertTrue(r.readerPlayer.played.value > 0)
         assertEquals("The build finished.", speech.bodies.value.last())
+    }
+
+    @Test
+    fun offByDefaultATalkRequestArmsNothingAndItsLaterFinalIsOnlyShown() = runTest {
+        assertFalse(AppSettings().readBackgroundCompletions, "reading later finals must be off until the person turns it on")
+        enabled = false
+        val r = rig()
+        r.speakAndLeave()
+        // Talk's own reply is read as before; nothing is armed for later ones.
+        assertEquals(listOf("Set."), r.gateway.speakBodies.value)
+        assertNull(r.reader.armedChat)
+        r.wake("15 minutes have passed.")
+        quiet()
+        assertEquals(listOf("Set."), r.gateway.speakBodies.value)
+        assertEquals(0, r.readerPlayer.played.value)
+        assertTrue(outcomes.value.isEmpty(), "outcomes while off: ${outcomes.value}")
+        assertTrue(r.session.state.value.messages.any { it is ChatMessage.Assistant && it.text.contains("15 minutes have passed.") })
+    }
+
+    @Test
+    fun turnedOffWhileALateFinalsFirstClipIsBeingFetchedStartsNoPlayer() = runTest {
+        val r = rig(held = true)
+        val speech = r.speech!!
+        r.speakAndLeave()
+        assertFalse(VoiceMedia.busy.value, "another voice holds the media in this test process")
+        r.wake("15 minutes have passed.")
+        withContext(Dispatchers.Default) { withTimeout(10_000) { speech.entered.await() } }
+        // The person turns the setting off while the clip is on its way.
+        enabled = false
+        speech.release.complete(Unit)
+        assertEquals(listOf(LatestVoiceReplies.Outcome.Silenced), outcome(1))
+        assertEquals(0, r.readerPlayer.played.value, "a clip started after the setting went off")
     }
 
     @Test

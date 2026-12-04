@@ -159,9 +159,10 @@ class VoiceController(
     private val readAloudKeepAlive: ReadAloudKeepAlive? = null,
     /** Live call transcripts kept on the phone, and given to the session's next call (LiveTranscripts). */
     private val liveTranscripts: LiveTranscripts? = null,
-    private val liveCalls: LiveCalls? = null,
     /** Reads later finals of the chat a voice request went to while it's the latest input ([LatestVoiceReplies]). */
     private val latestVoiceReplies: LatestVoiceReplies? = null,
+    // Last, so callers can still pass it as a trailing lambda.
+    private val liveCalls: LiveCalls? = null,
 ) {
     private val _chat = MutableStateFlow(VoiceChatState())
     val chat: StateFlow<VoiceChatState> = _chat.asStateFlow()
