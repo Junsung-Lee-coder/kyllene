@@ -77,6 +77,14 @@
     <string name="call_thinking">Denkt nach</string>
     <string name="call_working">Arbeitet: %1$s</string>
     <string name="call_speaking">Spricht</string>
+    <!-- Talk (Phone Live off) and the Phone Live switch. -->
+    <string name="voice_ready">Bereit</string>
+    <string name="voice_talk">Sprechen</string>
+    <string name="voice_hint_ready">Tippe aufs Mikro oder drücke die Kopfhörertaste, um zu sprechen</string>
+    <string name="voice_hint_tap_send">Tippe auf Senden, wenn du fertig bist</string>
+    <string name="voice_error_live_unavailable">Live-Sprache ist für dieses Profil auf deinem Gateway nicht eingerichtet. Schalte Telefon live aus, um stattdessen Anfragen aufzunehmen.</string>
+    <string name="settings_phone_live">Telefon live</string>
+    <string name="settings_phone_live_detail">Aus: Ein Sprachchat nimmt eine Anfrage auf, bis du sie sendest. An: Er startet einen Live-Anruf.</string>
     <!-- live call transcripts kept on the phone. -->
     <string name="voice_error_transcript_unsaved">Das Transkript dieses Anrufs konnte noch nicht auf dem Telefon gespeichert werden; es wird behalten und erneut versucht.</string>
     <string name="voice_error_transcript_unreadable">Ein Teil eines früheren Live-Anruf-Transkripts in diesem Chat konnte nicht gelesen werden. Es bleibt unverändert auf dem Telefon.</string>

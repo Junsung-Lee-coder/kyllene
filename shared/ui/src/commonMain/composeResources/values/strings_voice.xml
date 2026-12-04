@@ -83,6 +83,14 @@
     <string name="call_thinking">Thinking</string>
     <string name="call_working">Working: %1$s</string>
     <string name="call_speaking">Speaking</string>
+    <!-- Talk (Phone Live off) and the Phone Live switch. -->
+    <string name="voice_ready">Ready</string>
+    <string name="voice_talk">Talk</string>
+    <string name="voice_hint_ready">Tap the mic or press your earphones to talk</string>
+    <string name="voice_hint_tap_send">Tap send when you’re done</string>
+    <string name="voice_error_live_unavailable">Live voice isn't set up for this profile on your gateway. Turn Phone Live off to record requests instead.</string>
+    <string name="settings_phone_live">Phone Live</string>
+    <string name="settings_phone_live_detail">Off: a voice chat records one request until you send it. On: it starts a live call.</string>
     <!-- live call transcripts kept on the phone. -->
     <string name="voice_error_transcript_unsaved">This call's transcript couldn't be saved on the phone yet; it's kept and tried again.</string>
     <string name="voice_error_transcript_unreadable">Some earlier live call transcript in this chat couldn't be read. It's kept on the phone as it was.</string>
