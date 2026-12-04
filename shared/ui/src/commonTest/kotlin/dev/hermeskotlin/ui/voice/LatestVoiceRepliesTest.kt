@@ -95,6 +95,9 @@ class LatestVoiceRepliesTest {
     )
 
     private var account = "acct-A"
+    /** While set, the next look-up of the gateway's account says it [accountAsked] and waits for this, as a slow one does. */
+    @kotlin.concurrent.Volatile private var accountGate: CompletableDeferred<Unit>? = null
+    private val accountAsked = CompletableDeferred<Unit>()
     /** The person's opt-in (Settings › Voice › Read background results aloud); these tests turn it on unless they say. */
     @kotlin.concurrent.Volatile private var enabled = true
     private val outcomes = MutableStateFlow<List<LatestVoiceReplies.Outcome>>(emptyList())
@@ -109,7 +112,14 @@ class LatestVoiceRepliesTest {
         backgroundScope.coroutineContext[Job]!!.invokeOnCompletion { readerScope.cancel() }
         val speech = if (held) HeldSpeech() else null
         val readerPlayer = Player()
-        val reader = LatestVoiceReplies(speech?.audio ?: gateway.audio, readerPlayer, readerScope, enabled = { enabled }, account = { account },
+        val reader = LatestVoiceReplies(speech?.audio ?: gateway.audio, readerPlayer, readerScope, enabled = { enabled },
+            account = {
+                accountGate?.let { gate ->
+                    accountAsked.complete(Unit)
+                    gate.await()
+                }
+                account
+            },
             onOutcome = { outcomes.value = outcomes.value + it })
         val voice = VoiceController(
             gateway.audio, Recorder(), Player(), backgroundScope, backgroundScope, keepAlive = KeepAlive(),
@@ -282,6 +292,29 @@ class LatestVoiceRepliesTest {
         assertEquals(LatestVoiceReplies.Outcome.Phone, outcome(before + 1).last())
         assertTrue(r.readerPlayer.played.value > 0)
         assertEquals("The build finished.", speech.bodies.value.last())
+    }
+
+    @Test
+    fun textSentWhileTheAccountIsCheckedForAFetchedClipStartsNoPlayer() = runTest {
+        val r = rig(held = true)
+        val speech = r.speech!!
+        r.speakAndLeave()
+        assertFalse(VoiceMedia.busy.value, "another voice holds the media in this test process")
+
+        // A later final comes; its first clip is being fetched.
+        r.wake("15 minutes have passed.")
+        withContext(Dispatchers.Default) { withTimeout(10_000) { speech.entered.await() } }
+        // The clip arrives, and the last look before playing it waits on the gateway's account.
+        val gate = CompletableDeferred<Unit>()
+        accountGate = gate
+        speech.release.complete(Unit)
+        withContext(Dispatchers.Default) { withTimeout(10_000) { accountAsked.await() } }
+        // Text is sent meanwhile; then the account answers (the same one).
+        r.reader.textInput()
+        gate.complete(Unit)
+        assertEquals(LatestVoiceReplies.Outcome.Silenced, outcome(2).last(), "outcomes: ${outcomes.value}")
+        assertEquals(0, r.readerPlayer.played.value, "a clip was handed to the player after the text")
+        assertNull(r.reader.armedChat)
     }
 
     @Test
