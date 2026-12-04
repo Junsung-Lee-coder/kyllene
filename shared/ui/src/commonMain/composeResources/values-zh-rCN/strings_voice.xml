@@ -89,4 +89,7 @@
     <string name="voice_error_transcript_unsaved">此通话的转写暂时无法保存到手机；已保留并会重试。</string>
     <string name="voice_error_transcript_unreadable">此聊天中较早的实时通话转写有部分无法读取。它已按原样保留在手机上。</string>
     <string name="voice_error_transcript_tail_unsaved">此通话转写的末尾部分无法保存到手机。</string>
+    <!-- Earphones lost or unusable in a voice chat or Talk. -->
+    <string name="voice_error_headset_lost">耳机已断开，语音对话已停止，不会改用手机扬声器播放。</string>
+    <string name="voice_error_headset_mic_unavailable">此处无法使用耳机的麦克风，正在使用手机的麦克风收音。</string>
 </resources>

@@ -89,4 +89,7 @@
     <string name="voice_error_transcript_unsaved">A hívás átirata még nem menthető a telefonra; megtartjuk, és újra megpróbáljuk.</string>
     <string name="voice_error_transcript_unreadable">A csevegés egy korábbi élő hívásának átiratából egy rész nem olvasható. Változatlanul a telefonon marad.</string>
     <string name="voice_error_transcript_tail_unsaved">A hívás átiratának vége nem menthető a telefonra.</string>
+    <!-- Earphones lost or unusable in a voice chat or Talk. -->
+    <string name="voice_error_headset_lost">A fülhallgató lecsatlakozott, ezért a hangcsevegés leállt, ahelyett hogy a telefon hangszóróján folytatódott volna.</string>
+    <string name="voice_error_headset_mic_unavailable">A fülhallgató mikrofonja itt nem használható, ezért a telefon mikrofonja figyel.</string>
 </resources>

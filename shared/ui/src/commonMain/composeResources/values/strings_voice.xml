@@ -95,4 +95,7 @@
     <string name="voice_error_transcript_unsaved">This call's transcript couldn't be saved on the phone yet; it's kept and tried again.</string>
     <string name="voice_error_transcript_unreadable">Some earlier live call transcript in this chat couldn't be read. It's kept on the phone as it was.</string>
     <string name="voice_error_transcript_tail_unsaved">The end of this call's transcript couldn't be saved on the phone.</string>
+    <!-- Earphones lost or unusable in a voice chat or Talk. -->
+    <string name="voice_error_headset_lost">Your earphones disconnected, so the voice chat stopped instead of playing on the phone's speaker.</string>
+    <string name="voice_error_headset_mic_unavailable">Your earphones' microphone can't be used here, so the phone's microphone is listening.</string>
 </resources>

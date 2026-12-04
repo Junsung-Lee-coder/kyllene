@@ -55,6 +55,7 @@ android {
     }
 
     // The call's network handling is tested on Robolectric's ConnectivityManager.
+    // The watch's reply player and recognizer are tested on Robolectric's shadows.
     testOptions { unitTests.isIncludeAndroidResources = true }
 
     // As androidApp: WebRTC's native libraries stay compressed, so the watch app downloads smaller.
@@ -107,6 +108,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.play.services)
     testImplementation(libs.kotlin.test.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    // The reply player's and the wake recognizer's real Android paths, on Robolectric's shadows (test only).
     testImplementation(libs.robolectric)
 }
 
