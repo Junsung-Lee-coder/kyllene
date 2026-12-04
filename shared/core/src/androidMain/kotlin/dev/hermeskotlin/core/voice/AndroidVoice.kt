@@ -351,6 +351,12 @@ class AndroidSpeechPlayer(
     private var track: AudioTrack? = null
     /** A clip once it's ready to play. */
     private var clip: MediaPlayer? = null
+    /** [playIf]'s clip until it first sounds: asked before it starts, quietly ended when it may not. Under [lock]. */
+    private class ClipGate(val clip: MediaPlayer, val mayStart: () -> Boolean, val refuse: () -> Unit) {
+        /** Asked now; a gate that throws says no. */
+        fun opens(): Boolean = runCatching { mayStart() }.getOrDefault(false)
+    }
+    private var clipGate: ClipGate? = null
 
     /**
      * A chained chat with talk-over on, on the phone's own speaker, uses call routing, so the phone's echo cancelling
@@ -494,7 +500,7 @@ class AndroidSpeechPlayer(
             // Silenced, a let-go hold stays silent.
             if (muted && !on) return true
             track?.let { runCatching { if (on) it.pause() else it.play() } }
-            clip?.let { runCatching { if (on) { if (it.isPlaying) it.pause() } else if (!it.isPlaying) it.start() } }
+            clip?.let { runCatching { if (on) { if (it.isPlaying) it.pause() } else if (!it.isPlaying) startClip(it) } }
         }
         return true
     }
@@ -615,16 +621,37 @@ class AndroidSpeechPlayer(
     }
 
     override suspend fun play(audio: SpokenAudio) {
+        playGated(audio, null)
+    }
+
+    override suspend fun playIf(audio: SpokenAudio, mayStart: () -> Boolean): Boolean = playGated(audio, mayStart)
+
+    /** [play], or with [mayStart] [playIf]; false only when [mayStart] kept it from ever sounding. */
+    private suspend fun playGated(audio: SpokenAudio, mayStart: (() -> Boolean)?): Boolean {
         // Counted while it runs, so the mute outlasts it; silenced already, it plays nothing.
-        if (!synchronized(lock) { playing++; !muted }) return synchronized(lock) { playing--; releaseMute() }
+        if (!synchronized(lock) { playing++; !muted }) return synchronized(lock) { playing--; releaseMute(); true }
         try {
-            playClip(audio)
+            return playClip(audio, mayStart)
         } finally {
             synchronized(lock) { playing--; releaseMute() }
         }
     }
 
-    private suspend fun playClip(audio: SpokenAudio) {
+    /**
+     * Starts [player], the clip that's ready, from where it is. Under [lock]. A gated clip ([playIf]) that hasn't
+     * sounded yet starts only if its gate still says so, and otherwise ends quietly, never sounding.
+     */
+    private fun startClip(player: MediaPlayer) {
+        val gate = clipGate
+        if (gate != null && gate.clip === player) {
+            if (!gate.opens()) return gate.refuse()
+            // Sounding from here on: a hold let go later resumes it whatever the gate says.
+            clipGate = null
+        }
+        player.start()
+    }
+
+    private suspend fun playClip(audio: SpokenAudio, mayStart: (() -> Boolean)?): Boolean {
         val extension = when {
             "ogg" in audio.mimeType || "opus" in audio.mimeType -> "ogg"
             "wav" in audio.mimeType -> "wav"
@@ -635,6 +662,8 @@ class AndroidSpeechPlayer(
             File.createTempFile("hermes-speech-", ".$extension", context.cacheDir).apply { writeBytes(audio.bytes) }
         }
         val player = MediaPlayer()
+        // Kept from sounding by its gate ([playIf]).
+        var refused = false
         try {
             suspendCancellableCoroutine { continuation ->
                 player.setAudioAttributes(
@@ -660,9 +689,18 @@ class AndroidSpeechPlayer(
                         // A clip that's done already (silenced, or cancelled) is never started by a late callback.
                         if (!continuation.isActive) return@synchronized
                         clip = it
+                        if (mayStart != null) {
+                            clipGate = ClipGate(it, mayStart) {
+                                refused = true
+                                clipGate = null
+                                endQuietly()
+                            }
+                        }
                         when {
                             muted -> endQuietly()
-                            !holding -> it.start()
+                            !holding -> startClip(it)
+                            // Held: asked now too, so one that may no longer start doesn't wait for the let-go.
+                            mayStart != null && clipGate?.opens() == false -> clipGate?.refuse?.invoke()
                         }
                     }
                 }
@@ -673,11 +711,13 @@ class AndroidSpeechPlayer(
         } finally {
             synchronized(lock) {
                 if (clip === player) clip = null
+                if (clipGate?.clip === player) clipGate = null
                 endClip = null
             }
             player.release()
             file.delete()
         }
+        return !refused
     }
 
     private companion object {

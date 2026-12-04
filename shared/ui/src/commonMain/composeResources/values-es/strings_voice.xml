@@ -94,5 +94,5 @@
     <string name="voice_error_headset_mic_unavailable">No se puede usar aquí el micrófono de tus auriculares, así que escucha el micrófono del teléfono.</string>
     <!-- Fork: background results read aloud -->
     <string name="settings_read_background_results">Leer en voz alta los resultados en segundo plano</string>
-    <string name="settings_read_background_results_detail">Si tu última petición fue hablada, los resultados que llegan después por sí solos a su chat, como un recordatorio, se leen una vez en el teléfono o los auriculares que leerían una respuesta. El texto que envíes en cualquier chat los mantiene en silencio hasta que vuelvas a hablar.</string>
+    <string name="settings_read_background_results_detail">Si tu última petición se envió con «Hablar» en este teléfono, los resultados que llegan después por sí solos a su chat, como un recordatorio, se leen una vez en el teléfono o los auriculares que leerían una respuesta. El texto que envíes en cualquier chat los mantiene en silencio hasta que vuelvas a usar «Hablar».</string>
 </resources>

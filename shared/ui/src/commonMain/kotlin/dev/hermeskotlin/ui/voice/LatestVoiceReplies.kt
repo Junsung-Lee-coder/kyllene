@@ -39,9 +39,10 @@ import kotlinx.coroutines.withTimeoutOrNull
  *   reconnecting and the gateway's own events aren't input. No time limit.
  * - Only a later final told live by its own identity: never the history read on opening a chat, a turn resumed on
  *   attach, tool output, a partial reply, a plugin's card, another chat or account; each once.
- * - Text decides what starts automatically from then on, nothing else: a clip already playing plays out, but no clip
- *   is started after it, not even one whose voice was being fetched as the text went. Read aloud, by hand, is
- *   unaffected, as are voice chats and live calls.
+ * - Text decides what starts automatically from then on, nothing else: a clip already sounding plays out, but no clip
+ *   starts sounding after it, not even one whose voice was being fetched, or that the player was still getting ready
+ *   or holding, as the text went ([SpeechPlayer.playIf]). Read aloud, by hand, is unaffected, as are voice chats and
+ *   live calls.
  * - On the phone, through the Talk route ([SpeechPlayer.chainedChatAudio]: lost earphones stop it, never the
  *   speaker), only once no other voice has the media ([VoiceMedia]), and stopped when one takes it.
  */
@@ -164,9 +165,14 @@ class LatestVoiceReplies(
     private suspend fun accountOf(gateway: GatewayUrl): String? =
         try { account(gateway) } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
 
-    /** Still turned on, the latest input's chat, on the account that asked. */
-    private suspend fun mayRead(entry: Armed): Boolean =
-        enabled() && slot.load() === entry && isLatest(entry.ticket) && accountOf(entry.gateway) == entry.account
+    /**
+     * Still turned on, the latest input's chat, on the account that asked. The account is asked first: text sent while
+     * the gateway answers is seen by the checks after it.
+     */
+    private suspend fun mayRead(entry: Armed): Boolean = accountOf(entry.gateway) == entry.account && mayStart(entry)
+
+    /** Still turned on and the latest input's chat, answered at once: asked by the player where a clip would start. */
+    private fun mayStart(entry: Armed): Boolean = enabled() && slot.load() === entry && isLatest(entry.ticket)
 
     private suspend fun read(entry: Armed, body: String): Outcome {
         if (!mayRead(entry)) return Outcome.Silenced
@@ -182,15 +188,15 @@ class LatestVoiceReplies(
             return made.takeIf { mayRead(entry) }
         }
         return when {
-            play { clip(it) } > 0 -> Outcome.Phone
+            play(entry) { clip(it) } > 0 -> Outcome.Phone
             // Nothing started: text (or another account) came first.
             !mayRead(entry) -> Outcome.Silenced
             else -> Outcome.Refused
         }
     }
 
-    /** Plays clips from [next] until it has none; how many it played. */
-    private suspend fun play(next: suspend (index: Int) -> SpokenAudio?): Int {
+    /** Plays clips from [next] until it has none, or one may no longer start; how many it played. */
+    private suspend fun play(entry: Armed, next: suspend (index: Int) -> SpokenAudio?): Int {
         if (VoiceMedia.busy.value) return 0
         var played = 0
         coroutineScope {
@@ -207,8 +213,12 @@ class LatestVoiceReplies(
                     var index = 0
                     while (true) {
                         val clip = next(index++) ?: break
-                        // A clip the player can't play ends this reading, never the app.
-                        try { player.play(clip) } catch (e: CancellationException) { throw e } catch (_: Exception) { break }
+                        // A clip the player can't play ends this reading, never the app. Nor does one start once text
+                        // came: the player asks where it would first sound.
+                        val started = try {
+                            player.playIf(clip) { mayStart(entry) }
+                        } catch (e: CancellationException) { throw e } catch (_: Exception) { break }
+                        if (!started) break
                         played++
                     }
                 }

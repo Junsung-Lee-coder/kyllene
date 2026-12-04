@@ -94,5 +94,5 @@
     <string name="voice_error_headset_mic_unavailable">此处无法使用耳机的麦克风，正在使用手机的麦克风收音。</string>
     <!-- Fork: background results read aloud -->
     <string name="settings_read_background_results">朗读后台结果</string>
-    <string name="settings_read_background_results_detail">当你最近一次请求是用语音发出的,之后自行送达该聊天的结果(例如提醒)会在会朗读回复的手机或耳机上朗读一次。在任何聊天中发送文字都会让它们保持安静,直到你再次说话。</string>
+    <string name="settings_read_background_results_detail">当你最近一次请求是在这部手机上用“说话”发出的,之后自行送达该聊天的结果(例如提醒)会在会朗读回复的手机或耳机上朗读一次。在任何聊天中发送文字都会让它们保持安静,直到你再次使用“说话”。</string>
 </resources>
