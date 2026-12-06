@@ -1,12 +1,15 @@
 package dev.hermeskotlin.core.chat
 
+import dev.hermeskotlin.core.connection.ConnectionState
 import dev.hermeskotlin.core.rpc.FakeGateway
 import dev.hermeskotlin.core.rpc.event
+import dev.hermeskotlin.core.rpc.isCall
 import dev.hermeskotlin.core.rpc.json
 import dev.hermeskotlin.core.sessions.SessionsApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
@@ -123,6 +126,66 @@ class ManualReplyConnectionTest {
         assertTrue(legacy.answer(request, InputAnswers.approval(ApprovalChoice.Once), shared))
         assertEquals(3, dispatched)
         legacy.takeManualFinal(shared)
+    }
+
+    /**
+     * Keeps one other frame on its way onto [gateway]'s socket, so the client puts nothing else on it until that
+     * frame is let go: whatever is sent meanwhile waits its turn. Returns what lets it go.
+     */
+    private fun TestScope.holdTheSocket(gateway: FakeGateway): suspend () -> Unit {
+        val client = (gateway.connection.state.value as ConnectionState.Connected).client
+        val release = CompletableDeferred<Unit>()
+        gateway.socket.onSend = { frame -> if (frame.isCall("other.call")) release.await() }
+        val held = async { client.request("other.call") }
+        runCurrent()
+        check(gateway.sent("other.call").isEmpty()) { "fixture: that frame is still on its way" }
+        return {
+            release.complete(Unit)
+            held.await()
+        }
+    }
+
+    @Test
+    fun aRequestEndedWhileItsPromptWaitsForTheSocketDoesNothingAtDispatch() = runTest(timeout = 10.seconds) {
+        val (chat, gateway) = chat(canonical = false)
+        val letGo = holdTheSocket(gateway)
+        var dispatched = 0
+        val owner = ChatSession.ManualReply(atDispatch = { dispatched++ })
+        val sending = async { chat.sendManual("Dim the lights", owner) }
+        runCurrent()
+        // End, or the audio taken away, while the prompt still waits its turn at the socket.
+        sending.cancelAndJoin()
+        assertEquals(0, dispatched, "a prompt that never went onto the socket was treated as sent")
+        letGo()
+        runCurrent()
+        assertTrue(gateway.sent("prompt.submit").isEmpty(), "fixture: the prompt never went")
+        assertEquals(0, dispatched)
+        chat.takeManualFinal(owner)
+    }
+
+    @Test
+    fun aSpokenAnswerEndedWhileItWaitsForTheSocketDoesNothingAtDispatch() = runTest(timeout = 10.seconds) {
+        val (chat, gateway) = chat(canonical = false)
+        var dispatched = 0
+        val owner = ChatSession.ManualReply(atDispatch = { dispatched++ })
+        assertEquals(true, chat.sendManual("Write the report", owner))
+        assertEquals(1, dispatched, "fixture: the prompt itself was handed over")
+        val letGo = holdTheSocket(gateway)
+        // An answer goes as the reply to the gateway's own request, or as a call of its own: both wait their turn.
+        val asked = InputRequest.Approval("srq-1", "ls", "List files", null, listOf(ApprovalChoice.Once, ApprovalChoice.Deny))
+        val control = asked.copy(id = "ctl-1", delivery = InputRequestDelivery.PendingControl(1L))
+        listOf(asked, control).forEach { request ->
+            val answering = async { chat.answer(request, InputAnswers.approval(ApprovalChoice.Once), owner) }
+            runCurrent()
+            answering.cancelAndJoin()
+        }
+        assertEquals(1, dispatched, "an answer that never went onto the socket was treated as sent")
+        letGo()
+        runCurrent()
+        assertTrue(gateway.sent("approval.respond").isEmpty(), "fixture: neither answer went")
+        assertTrue(gateway.sent.none { "result" in it })
+        assertEquals(1, dispatched)
+        chat.takeManualFinal(owner)
     }
 
     @Test
