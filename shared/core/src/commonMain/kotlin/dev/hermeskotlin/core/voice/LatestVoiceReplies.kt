@@ -226,6 +226,13 @@ class LatestVoiceReplies(
         return clock.order == dispatch.order && clock.askId == dispatch.askId
     }
 
+    /**
+     * The Ask [node]'s current link took at [order] or after it, if any. An Ask refused or dropped before that one is
+     * that Ask again, or one the Watch has asked past: only that Ask's own end is owed.
+     */
+    internal fun watchAskSince(node: String, order: Long): String? =
+        inputs.load().watches[node]?.takeIf { it.order >= order }?.askId
+
     private fun unlisten(was: Armed) {
         was.watch?.retire()
         onOutcome(Outcome.Off)

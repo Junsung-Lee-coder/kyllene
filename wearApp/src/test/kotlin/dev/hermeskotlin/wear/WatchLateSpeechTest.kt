@@ -156,6 +156,21 @@ class WatchLateSpeechTest {
         assertTrue(assertNotNull(link.snapshotRecognizedInput(active)).order > before)
     }
 
+    @Test fun thePhonesOwnEndOfAnAskFreesTheHiddenWakeGuardThatTheWatchsTimeoutKeeps() {
+        val link = replyReceiver()
+        val owner = WatchScope("https://gateway.example", "personal")
+        // As the watch's own timeout leaves a sent ask: failed here, with no word from the phone.
+        ReflectionHelpers.getField<MutableStateFlow<WatchTurn?>>(link, "_turn").value =
+            WatchTurn("ask", null, ReplyUpdate("ask", ReplyPhase.Failed, chatId = "chat", scope = owner))
+        ReflectionHelpers.setField(link, "unsettledAsk", "ask")
+        assertTrue(link.wakeTurnBusy(), "a timeout doesn't prove the request never ran on the phone")
+        // The phone says the ask never began: its own end, which is what lets hidden wake go on.
+        link.onMessage(WearPaths.REPLY, WearJson.encode(ReplyUpdate("ask", ReplyPhase.Failed, chatId = "chat", scope = owner,
+            seq = 1, error = "The connection to your phone changed. Ask again.")))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(link.wakeTurnBusy())
+    }
+
     @Test fun doneComingReservesThePlayerUntilTheSlowImmediateClipFinishes() {
         val link = replyReceiver()
         link.immediate(ReplySpeech.Coming, seq = 1)

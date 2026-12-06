@@ -267,9 +267,15 @@ class WatchRelay(
         val input = ask.input
         val spoken = recording?.isNotEmpty() == true || ask.recognizedSpeech && ask.text.isNotBlank()
         val dispatch = if (input != null && latest != null) {
-            latest.takeWatchAsk(node, ask.id, input, text = !spoken) ?: return expectedNothing()
+            latest.takeWatchAsk(node, ask.id, input, text = !spoken)
+                ?: return notTaken(node, ask, waitedOn = latest.watchAskSince(node, input.order) == null)
         } else null
         fun canTakeOver(): Boolean = dispatch == null || latest?.currentWatchAsk(dispatch, requireLink = true) == true
+        // Taken, then dropped before its turn began: said, unless the watch has asked since (that ask's end settles it).
+        fun dropped(): String? {
+            val since = dispatch?.let { latest?.watchAskSince(node, it.order) }
+            return if (since == null || since == ask.id) NOT_TAKEN else null
+        }
         val prefs = settings.settings.value
         val ticket = dispatch?.late
         val owner = ask.scope
@@ -282,23 +288,23 @@ class WatchRelay(
         // Busy at once, before the caller returns: that is when Android still lets the app keep itself up.
         asking = true
         scope.launch {
-            val refused = turnLock.withLock {
+            val refusal: String? = turnLock.withLock {
                 if (!canTakeOver()) {
                     pendingLate.compareAndSet(pending, null)
                     if (turn?.isActive != true) asking = false
-                    return@withLock false
+                    return@withLock dropped()
                 }
                 if (ask.backgroundWake && (hasIncumbentTurn() || calls.load() > 0)) {
                     pendingLate.compareAndSet(pending, null)
                     if (turn?.isCompleted != false) asking = false
-                    return@withLock true
+                    return@withLock "Another request or call is already active."
                 }
                 // Joined, so the old turn's last update can't land after the new one's first.
                 if (!ask.backgroundWake) turn?.cancelAndJoin()
                 if (!canTakeOver()) {
                     pendingLate.compareAndSet(pending, null)
                     asking = false
-                    return@withLock false
+                    return@withLock dropped()
                 }
                 releaseLater?.cancel()
                 turnAskId = ask.id
@@ -317,14 +323,31 @@ class WatchRelay(
                         }
                     }
                 }
-                false
+                null
             }
-            if (refused) {
-                val reply = ReplyUpdate(ask.id, ReplyPhase.Failed, chatId = ask.chatId, seq = 1, scope = ask.scope,
-                    error = "Another request or call is already active.")
-                outbox.sendSafely(node, WearPaths.REPLY, WearJson.encode(reply))
-            }
+            if (refusal != null) refuse(node, ask, refusal)
         }
+    }
+
+    /**
+     * A numbered ask refused as it arrived (its link retired on the way, or an input the watch has moved past) is never
+     * answered: not busy for it, as after [expectedNothing]. [waitedOn]: the watch has asked nothing since, so it still
+     * waits on this one and is told it failed. Never the ask being answered, should its frame come again.
+     */
+    private fun notTaken(node: String, ask: WatchAsk, waitedOn: Boolean) {
+        scope.launch {
+            val answering = turnLock.withLock {
+                if (turn?.isActive != true) asking = false
+                turnAskId == ask.id
+            }
+            if (waitedOn && !answering) refuse(node, ask, NOT_TAKEN)
+        }
+    }
+
+    /** The ask's own end for one that never began: the watch stops waiting on it, and no other ask is touched. */
+    private suspend fun refuse(node: String, ask: WatchAsk, why: String) {
+        val reply = ReplyUpdate(ask.id, ReplyPhase.Failed, chatId = ask.chatId, seq = 1, scope = ask.scope, error = why)
+        outbox.sendSafely(node, WearPaths.REPLY, WearJson.encode(reply))
     }
 
     /**
@@ -1033,6 +1056,7 @@ class WatchRelay(
     companion object {
         val SIGNED_OUT = WatchCallLine.SignedOut.english
         const val NOTHING_HEARD = "I didn't catch that."
+        private const val NOT_TAKEN = "The connection to your phone changed. Ask again."
         private const val CHAT_LIST_SIZE = 15
         private const val LATE_ROUTE_MS = 2_500L
         private const val MAX_TITLE = 80
