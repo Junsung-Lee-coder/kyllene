@@ -171,7 +171,7 @@ class PhoneWakeRunnerTest {
     }
 
     @Test
-    fun aLateReadingKeepsTheWindowShutAndEndsAnOpenOneAsAnyVoiceDoes() = runTest {
+    fun aLateReadingKeepsTheWindowShutAndCannotBeginOverAnOpenOne() = runTest {
         val fake = Fake { _, _ -> awaitCancellation() }
         val shown = MutableStateFlow(false)
         // Wired to the phone's voices as the app wires it (PhoneWakeController), not to a flow of the test's own.
@@ -193,21 +193,49 @@ class PhoneWakeRunnerTest {
         wait(5_000)
         try {
             // A later final is being read aloud: a chat coming on screen opens no window over it.
-            VoiceMedia.lateReading(true)
+            assertTrue(VoiceMedia.lateReading(true), "fixture: nothing else holds the media in this test process")
             shown.value = true
             wait(1_000)
             assertEquals(0, fake.sessions, "the wake phrase listened over a late reading")
-            // The reading over and its cooldown past, a chat shown again listens; a reading starting then ends it at once.
+            // The reading over and its cooldown past, a chat shown again listens. While it does it has the media: a
+            // reading can't begin over it, and the recognizer isn't cut short by one.
             shown.value = false
             VoiceMedia.lateReading(false)
             wait(5_000)
             shown.value = true
             wait(1_000)
             assertEquals(1, fake.open)
-            VoiceMedia.lateReading(true)
+            assertFalse(VoiceMedia.lateReading(true), "a late reading took the media the recognizer holds")
             runCurrent()
-            assertEquals(0, fake.open, "the recognizer kept the microphone once a late reading began")
+            assertEquals(1, fake.open)
+            assertFalse(VoiceMedia.busy.value, "a reading that never began says it has the speaker")
         } finally {
+            VoiceMedia.lateReading(false)
+        }
+    }
+
+    @Test
+    fun theRecognizerAndALateReadingTakeTheMediaOneAtATimeAndOnlyTheHolderGivesItBack() {
+        assertFalse(VoiceMedia.busy.value, "another voice holds the media in this test process")
+        try {
+            assertTrue(VoiceMedia.wakeHolds(true))
+            assertFalse(VoiceMedia.lateReading(true), "a reading took the media while the recognizer held it")
+            assertFalse(VoiceMedia.lateReading(false), "a reading gave back what the recognizer holds")
+            assertFalse(VoiceMedia.lateReading(true))
+            assertTrue(VoiceMedia.wakeHolds(false))
+
+            assertTrue(VoiceMedia.lateReading(true))
+            assertTrue(VoiceMedia.busy.value)
+            assertFalse(VoiceMedia.wakeHolds(true), "the recognizer took the media while a reading held it")
+            assertFalse(VoiceMedia.wakeHolds(false), "the recognizer gave back what a reading holds")
+            assertFalse(VoiceMedia.wakeHolds(true))
+            assertTrue(VoiceMedia.lateReading(false))
+            assertFalse(VoiceMedia.busy.value)
+
+            // Given back, it is free for either again: nothing stays held.
+            assertTrue(VoiceMedia.wakeHolds(true))
+        } finally {
+            VoiceMedia.wakeHolds(false)
             VoiceMedia.lateReading(false)
         }
     }

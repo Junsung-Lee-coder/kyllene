@@ -73,11 +73,12 @@ class LatestVoiceReplies(
     private val mediaBusy: StateFlow<Boolean> = MutableStateFlow(false),
     private val watchAccount: suspend (GatewayUrl) -> String? = account,
     /**
-     * Told while a later final is read aloud on the phone, from before its first clip is fetched until its last has
-     * ended: the reading has the speaker as any voice has, so what listens for a wake phrase stays shut meanwhile.
-     * [mediaBusy] must not count this reading itself.
+     * Takes the media for a later final read aloud on the phone (true, before its first clip is fetched) and gives it
+     * back (false, once its last has ended or it stops). One claim shared with what listens for a wake phrase: refused
+     * (false) while that has the media, and then nothing is read; held, that stays shut. [mediaBusy] must not count
+     * this reading itself.
      */
-    private val onReading: (Boolean) -> Unit = {},
+    private val onReading: (Boolean) -> Boolean = { true },
 ) {
     /** How a later final, or the armed slot, ended. */
     enum class Outcome { Off, Silenced, NoWords, Busy, Phone, Watch, Refused }
@@ -482,9 +483,8 @@ class LatestVoiceReplies(
     /** Plays clips from [next] until it has none, or one may no longer start; how many it played. */
     private suspend fun play(entry: Armed, next: suspend (index: Int) -> SpokenAudio?): Int {
         if (mediaBusy.value) return 0
-        // Said before anything is fetched, and [mediaBusy] is looked at again where each clip would sound: of this
-        // reading and whoever takes the media at the same moment, at least one sees the other and gives way.
-        onReading(true)
+        // One claim, taken or refused at once, before anything is fetched; given back on every way out.
+        if (!onReading(true)) return 0
         return try { playClips(entry, next) } finally { onReading(false) }
     }
 

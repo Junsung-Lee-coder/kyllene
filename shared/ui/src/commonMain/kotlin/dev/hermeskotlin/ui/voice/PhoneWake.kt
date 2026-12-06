@@ -26,6 +26,18 @@ object VoiceMedia {
     /** The one reading of later finals aloud ([lateReading]), among [owners]. */
     private val lateReader = Any()
     private val _busyForLateReading = MutableStateFlow(false)
+    /** The wake phrase's recognizer ([wakeHolds]). */
+    private val wakeListener = Any()
+
+    /**
+     * The one claim shared by the two that start unasked, the wake phrase's recognizer and a late reading: [wakeListener],
+     * [lateReader], or null. Taken by compare-and-set where each starts, so never by both, and given back only by the
+     * one that took it.
+     */
+    private val unasked = MutableStateFlow<Any?>(null)
+
+    private fun claim(owner: Any, on: Boolean): Boolean =
+        if (on) unasked.compareAndSet(null, owner) else unasked.compareAndSet(owner, null)
 
     /** True while one does: the wake phrase doesn't listen then. Told as each changes: for watching, not for a check. */
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
@@ -56,10 +68,17 @@ object VoiceMedia {
     val busyForLateReading: StateFlow<Boolean> = _busyForLateReading.asStateFlow()
 
     /**
-     * A later final is being read aloud ([on]) or no longer. It has the speaker as any voice has ([busy], [busyNow]),
-     * so the wake phrase neither listens over it nor right after it, and starts nothing over it.
+     * A reading of a later final takes the media ([on], before anything of it is fetched) or gives it back. Taking it is
+     * the one claim it shares with the wake phrase's recognizer ([wakeHolds]): false, and nothing is taken, while that
+     * listens; nothing may be read then. Held, it has the speaker as any voice has ([busy], [busyNow]), so the wake
+     * phrase neither listens over it nor right after it, and starts nothing over it. Giving back is false when it
+     * holds nothing.
      */
-    fun lateReading(on: Boolean) = report(lateReader, on)
+    fun lateReading(on: Boolean): Boolean {
+        if (!claim(lateReader, on)) return false
+        report(lateReader, on)
+        return true
+    }
 
     internal fun probe(owner: Any, busy: (() -> Boolean)?) {
         probes.update { if (busy == null) it - owner else it + (owner to busy) }
@@ -67,10 +86,16 @@ object VoiceMedia {
 
     private val wakeListening = MutableStateFlow(false)
 
-    /** The wake phrase's recognizer holds the microphone now (from before it listens until it has let go). */
-    fun wakeHolds(on: Boolean) {
+    /**
+     * The wake phrase's recognizer takes the microphone ([on], from before it listens) or has let go. Taking it is the
+     * one claim it shares with a late reading ([lateReading]): false, and nothing is held, while one reads; the
+     * recognizer must not open then. Letting go is false when it holds nothing.
+     */
+    fun wakeHolds(on: Boolean): Boolean {
+        if (!claim(wakeListener, on)) return false
         wakeListening.value = on
         refresh()
+        return true
     }
 
     /**

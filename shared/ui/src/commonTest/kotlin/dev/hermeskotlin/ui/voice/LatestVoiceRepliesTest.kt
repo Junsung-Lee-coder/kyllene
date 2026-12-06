@@ -328,7 +328,7 @@ class LatestVoiceRepliesTest {
         r.speakAndLeave()
         assertFalse(VoiceMedia.busy.value, "another voice holds the media in this test process")
         // The wake phrase's window is open: its recognizer has the microphone.
-        VoiceMedia.wakeHolds(true)
+        assertTrue(VoiceMedia.wakeHolds(true), "fixture: nothing else holds the media in this test process")
         try {
             r.wake("15 minutes have passed.")
             quiet()
@@ -372,7 +372,7 @@ class LatestVoiceRepliesTest {
         val r = rig(watchesMedia = false)
         r.speakAndLeave()
         // The wake phrase's recognizer has the media, and nothing this reader watches says so.
-        VoiceMedia.wakeHolds(true)
+        assertTrue(VoiceMedia.wakeHolds(true), "fixture: nothing else holds the media in this test process")
         try {
             r.wake("15 minutes have passed.")
             assertEquals(listOf(LatestVoiceReplies.Outcome.Refused), outcome(1))

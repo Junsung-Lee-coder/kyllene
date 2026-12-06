@@ -125,8 +125,9 @@ class PhoneWakeRunner(
     private suspend fun window() {
         if (!mayListen()) return
         val end = whileHolds(allowedNow) {
-            // Held from before the recognizer opens until it has let go, which the voice's own start waits for.
-            VoiceMedia.wakeHolds(true)
+            // Held from before the recognizer opens until it has let go, which the voice's own start waits for. Not
+            // held: a late reading took the media since the checks above, and the recognizer stays shut.
+            if (!VoiceMedia.wakeHolds(true)) return@whileHolds null
             try {
                 loop.window(WAKE_SCREEN_WINDOW_MS)
             } finally {
@@ -142,8 +143,9 @@ class PhoneWakeRunner(
     private suspend fun backgroundWindow() {
         if (!mayListenBackground()) return
         val end = whileHolds(backgroundAllowedNow) {
-            // Held from before the recognizer opens until it has let go, which the voice's own start waits for.
-            VoiceMedia.wakeHolds(true)
+            // Held from before the recognizer opens until it has let go, which the voice's own start waits for. Not
+            // held: a late reading took the media since the checks above, and the recognizer stays shut.
+            if (!VoiceMedia.wakeHolds(true)) return@whileHolds null
             try {
                 backgroundLoop.window(WAKE_SCREEN_WINDOW_MS)
             } finally {
