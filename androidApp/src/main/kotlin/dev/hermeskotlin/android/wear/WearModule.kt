@@ -29,8 +29,22 @@ val wearModule = module {
     single { PebbleRequests(get(), get(), get(), get(), get()) }
     single { PebbleRinger(androidContext(), get(), get(), get(), get()) }
     single {
-        val latest = get<LatestVoiceReplies>()
-        WatchRelay(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), words = CatalogueWatchCallWords, latestReplies = latest)
+        WatchRelay(
+            gateways = get(),
+            auth = get(),
+            profiles = get(),
+            connection = get(),
+            sessions = get(),
+            audio = get(),
+            host = get(),
+            appScope = get(),
+            outbox = get(),
+            bots = get(),
+            botChats = get(),
+            settings = get(),
+            words = CatalogueWatchCallWords,
+            latestReplies = get<LatestVoiceReplies>(),
+        )
     }
     // The watch's live calls are kept with the phone's (LiveTranscripts).
     single { WatchCalls(get(), get(), get(), get(), get(), transcripts = get()) }
