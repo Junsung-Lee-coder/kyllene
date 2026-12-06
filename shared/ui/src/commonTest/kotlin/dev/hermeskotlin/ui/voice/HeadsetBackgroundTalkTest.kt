@@ -614,6 +614,30 @@ class HeadsetBackgroundTalkTest {
     }
 
     @Test
+    fun aHiddenRequestThatNeverReachesTheGatewayLeavesTheEarlierRequestsLateReadingArmed() = runTest {
+        val reader = LatestVoiceReplies(
+            audioApi("unused", mutableListOf(), StandardTestDispatcher(testScheduler)), FakePlayer(), backgroundScope,
+            enabled = { true }, account = { "acct-A" },
+        )
+        // No link to the gateway: the request is heard and written down, and its send is turned down before anything goes.
+        val h = createHarness(transcript = "Dim the lights", latestVoiceReplies = reader)
+        val session = h.host.session.value!!
+        val earlier = reader.voiceInput()
+        reader.follow(session, gateway, null, earlier)
+        assertSame(session, reader.armedChat)
+
+        assertTrue(h.controller.onPress(down = true, repeat = 0, downTime = 60_000L, device = 22))
+        assertEquals(1, h.recorder.started.receive())
+        assertTrue(h.controller.onPress(down = true, repeat = 0, downTime = 60_100L, device = 22))
+        h.voice.chat.first { it.phase == VoicePhase.Off }
+        testScheduler.runCurrent()
+        assertEquals(1, h.transcribes.size, "fixture: the request was heard and written down")
+        assertTrue(reader.isLatest(earlier), "a request that never went to the gateway retired the one before it")
+        assertSame(session, reader.armedChat)
+        h.controller.stop()
+    }
+
+    @Test
     fun readyPhaseAcceptsNextPressInForegroundAndExplicitEndLeavesNoAutoListen() = runTest {
         val transcribes = mutableListOf<String>()
         val recorder = QuietManualRecorder()
