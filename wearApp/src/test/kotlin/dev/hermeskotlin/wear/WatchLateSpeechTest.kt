@@ -44,6 +44,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
@@ -351,6 +352,122 @@ class WatchLateSpeechTest {
         offer(report = 8) { false }
         ready(clips.last())
         assertFalse(link.wakeTurnBusy(), "hidden wake stayed shut after a later result was refused")
+    }
+
+    /**
+     * The hidden recorder, told to [link] as the app's wake tells its own: it doesn't open over a voice that sounds or
+     * is awaited, and the link knows of the request it holds until that is sent or dropped.
+     */
+    private fun hiddenRecorder(link: WatchLink, recording: CompletableDeferred<ByteArray?>): WatchBackgroundCommandOwner {
+        val store = ReflectionHelpers.getField<WatchStore>(link, "store")
+        store.phoneScope = WatchScope("https://gateway.example", "personal")
+        store.setWake(WatchWakeSettings(enabled = true, phrases = "nova"))
+        store.setBackgroundWake(true)
+        val hidden = WatchBackgroundCommandOwner(
+            store = store,
+            synchronizeProfile = { true },
+            profileReset = { 0L },
+            liveVoice = { false },
+            callActive = { false },
+            startLiveCall = { false },
+            recordAudio = { recording.await() },
+            submitAsk = { _, _, _ -> },
+            canRecord = { true },
+            deviceLocked = { false },
+            standbyArmed = { true },
+            busy = { player.speaking.value || link.wakeTurnBusy() },
+        )
+        link.hiddenCapture = { hidden.pending.value }
+        return hidden
+    }
+
+    @Test fun aRepliesVoiceThatOnlyComesWhileTheHiddenRecorderHoldsARequestIsNotReadOverIt() {
+        val link = replyReceiver()
+        val recording = CompletableDeferred<ByteArray?>()
+        val hidden = hiddenRecorder(link, recording)
+        link.immediate(ReplySpeech.Coming, seq = 1)
+        // No clip for longer than the player waits: the voice is given up on, and hidden wake may open.
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        assertFalse(link.wakeTurnBusy(), "fixture: hidden wake may open")
+        scope.launch { hidden.dispatch(scope, 2_000) }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(hidden.capturing.value, "fixture: the hidden recorder is open")
+
+        // The reply's first clip arrives only now.
+        link.onSpeech(WearPaths.speechPath("ask", 0, 2, "audio/wav"), ByteArray(64))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(clips.isEmpty(), "a reply's delayed clip was taken for reading while the hidden recorder held the microphone")
+        assertFalse(player.speaking.value)
+        assertTrue(hidden.capturing.value, "a clip that isn't read disturbed the hidden recording")
+        assertFalse(link.wakeTurnBusy())
+
+        // The recorder lets go with nothing said. What is left of that voice doesn't start now, nor hold the guard shut.
+        recording.complete(null)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(hidden.pending.value, "fixture: the unsent request is dropped")
+        link.onSpeech(WearPaths.speechPath("ask", 1, 2, "audio/wav"), ByteArray(64))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(clips.isEmpty(), "the rest of a voice whose start was dropped was taken for reading")
+        assertFalse(player.speaking.value)
+        assertFalse(link.wakeTurnBusy(), "half a voice that can't be read kept hidden wake shut")
+    }
+
+    @Test fun theWatchsOwnVoiceForAReplyDoesNotStartWhileTheHiddenRecorderHoldsARequest() {
+        val link = replyReceiver()
+        val recording = CompletableDeferred<ByteArray?>()
+        val hidden = hiddenRecorder(link, recording)
+        link.immediate(ReplySpeech.Coming, seq = 1)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        scope.launch { hidden.dispatch(scope, 2_000) }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(hidden.capturing.value, "fixture: the hidden recorder is open")
+        val engine = ShadowTextToSpeech.getLastTextToSpeechInstance()
+        // The gateway's voice failed after all, and the phone says so only now.
+        link.immediate(ReplySpeech.Unavailable, seq = 2, text = "Set.")
+        assertSame(engine, ShadowTextToSpeech.getLastTextToSpeechInstance(), "the watch's own voice was started over the hidden recording")
+        assertFalse(player.speaking.value)
+        assertTrue(hidden.capturing.value)
+        recording.complete(null)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(hidden.pending.value)
+    }
+
+    @Test fun aRepliesClipInTimeSoundsAtOnceAndTheHiddenRecorderDoesNotOpenOverIt() {
+        val link = replyReceiver()
+        val hidden = hiddenRecorder(link, CompletableDeferred<ByteArray?>())
+        link.immediate(ReplySpeech.Coming, seq = 1)
+        link.onSpeech(WearPaths.speechPath("ask", 0, 1, "audio/wav"), ByteArray(64))
+        shadowOf(Looper.getMainLooper()).idle()
+        val clip = clips.single()
+        ready(clip)
+        assertEquals(ShadowMediaPlayer.State.STARTED, clip.state, "a clip that came in time was held back")
+        assertTrue(player.speaking.value)
+        // The other way round: nothing is recorded while it is read.
+        scope.launch { hidden.dispatch(scope, 2_000) }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(hidden.pending.value, "the hidden recorder opened over a reply being read")
+        assertEquals(ShadowMediaPlayer.State.STARTED, clip.state)
+    }
+
+    @Test fun aRepliesDelayedClipIsStillReadWhenTheHiddenRecorderIsIdleAndKeepsItFromOpening() {
+        val link = replyReceiver()
+        val hidden = hiddenRecorder(link, CompletableDeferred<ByteArray?>())
+        link.immediate(ReplySpeech.Coming, seq = 1)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        assertFalse(link.wakeTurnBusy(), "fixture: the voice was given up on")
+        link.onSpeech(WearPaths.speechPath("ask", 0, 1, "audio/wav"), ByteArray(64))
+        shadowOf(Looper.getMainLooper()).idle()
+        val clip = clips.single()
+        // From the moment it is taken, before it is heard, nothing is recorded over it.
+        scope.launch { hidden.dispatch(scope, 2_000) }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(hidden.pending.value, "the hidden recorder opened over a reply's clip being got ready")
+        ready(clip)
+        assertEquals(ShadowMediaPlayer.State.STARTED, clip.state)
+        assertTrue(link.wakeTurnBusy())
+        clip.invokeCompletionListener()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(link.wakeTurnBusy())
     }
 
     @Test fun doneComingReservesThePlayerUntilTheSlowImmediateClipFinishes() {
