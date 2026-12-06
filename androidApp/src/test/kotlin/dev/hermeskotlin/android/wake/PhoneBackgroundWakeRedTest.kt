@@ -66,6 +66,9 @@ import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.koin.core.context.startKoin
+import org.koin.core.context.stopKoin
+import org.koin.dsl.module
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -97,11 +100,10 @@ class PhoneBackgroundWakeRedTest {
     private val wakeOwners = mutableListOf<Any>()
     private val controllers = mutableListOf<PhoneWakeController>()
     private val stores = mutableListOf<SettingsStore>()
+    private var ownsKoin = false
 
     @After
     fun tearDown() {
-        PhoneWakeService.testKeeper = null
-        PhoneWakeService.testNotifications = null
         PhoneWakeService.foregroundAdmitter = null
         audioManager.isMicrophoneMute = false
         controllers.forEach { it.stop() }
@@ -117,6 +119,7 @@ class PhoneBackgroundWakeRedTest {
         scopes.forEach { it.cancel() }
         scopes.clear()
         stores.clear()
+        if (ownsKoin) stopKoin()
     }
 
     private fun idle(ms: Long = 0L) {
@@ -229,8 +232,14 @@ class PhoneBackgroundWakeRedTest {
         )
         val notifications = ChatNotifications(app)
         val standby = PhoneWakeStandbyKeeper(app)
-        PhoneWakeService.testKeeper = standby
-        PhoneWakeService.testNotifications = notifications
+        if (ownsKoin) stopKoin()
+        startKoin {
+            modules(module {
+                single { standby }
+                single { notifications }
+            })
+        }
+        ownsKoin = true
 
         val recorder = SuspendingRecorder()
         val userVoiceKeepAlive = FakeVoiceKeepAlive(admit = admitUserVoiceService)
