@@ -39,6 +39,7 @@ import dev.hermeskotlin.wearlink.WearPaths
 import io.ktor.client.engine.mock.toByteArray
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -101,6 +102,12 @@ class WatchLateRepliesTest {
             .mapNotNull { WearJson.decode<ReplyUpdate>(it.data) }
     }
 
+    /** Holds the gateway's next answer to whose session this is: [entered] once it is asked, answered on [release]. */
+    private class HeldAccountCheck {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+    }
+
     private class Rig(
         val relay: WatchRelay,
         val gateway: FakeGateway,
@@ -122,6 +129,7 @@ class WatchLateRepliesTest {
         val finishImmediateTts: CompletableDeferred<Unit>?,
         val freshAuthEntered: CompletableDeferred<Unit>,
         val finishFreshAuth: CompletableDeferred<Unit>?,
+        val heldAccountCheck: MutableStateFlow<HeldAccountCheck?>,
         val setHistory: (String) -> Unit,
     )
 
@@ -162,6 +170,7 @@ class WatchLateRepliesTest {
         val finishImmediateTts = if (holdImmediateTts) CompletableDeferred<Unit>() else null
         val freshAuthEntered = CompletableDeferred<Unit>()
         val finishFreshAuth = if (holdFreshAuth) CompletableDeferred<Unit>() else null
+        val heldAccountCheck = MutableStateFlow<HeldAccountCheck?>(null)
         var accountChecks = 0
         val gateway = FakeGateway(backgroundScope, reconnects = true).apply {
             ready = { """{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}""" }
@@ -180,6 +189,10 @@ class WatchLateRepliesTest {
                         if (++accountChecks == 2 && holdFreshAuth) {
                             freshAuthEntered.complete(Unit)
                             finishFreshAuth!!.await()
+                        }
+                        heldAccountCheck.value?.let { held ->
+                            held.entered.complete(Unit)
+                            held.release.await()
                         }
                         json("""{"user_id":${account.value?.let(::JsonPrimitive)},"provider":"github"}""")
                     }
@@ -256,7 +269,7 @@ class WatchLateRepliesTest {
         return Rig(relay, gateway, outbox, speakBodies, latest, phonePlays, account, laterSynthesisGate,
             laterSynthesisEntered, phoneAtStart, phoneReady, phoneFinished, settings,
             transcriptionEntered, transcriptionCount, transcribe, immediateEntered, finishImmediateTts,
-            freshAuthEntered, finishFreshAuth) { history = it }
+            freshAuthEntered, finishFreshAuth, heldAccountCheck) { history = it }
     }
 
     /** Completes the originating watch ask on a brand-new chat (`stored-1`) and verifies its immediate reply. */
@@ -1216,6 +1229,83 @@ class WatchLateRepliesTest {
             val clip = s.offered()
             s.latest.textInput()
             assertFalse(s.relay.allowLateSpeech(watchNode, clip))
+        } finally { s.relay.close() }
+    }
+
+    // Two sentences, each too long to share the first clip with the other.
+    private val twoClips =
+        "The first check finished without a single failure and every part of it was written down for later reading. " +
+            "The second check found two things that should be looked at again before anyone relies on what it reported."
+
+    private suspend fun Rig.offeredClips(count: Int): List<LateWatchClip> =
+        outbox.streams.first { s -> s.count { it.path == WearPaths.LATE_SPEECH } >= count }
+            .filter { it.path == WearPaths.LATE_SPEECH }
+            .map { assertNotNull(LateWatchClip.read(it.data)).first }
+
+    @Test
+    fun phoneTextTakenWhileTheWatchStartIsStillBeingCheckedRefusesIt() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, "15 minutes have passed.")
+            val clip = s.offered()
+            // The watch's request has arrived, and the phone is asking the gateway whose session this is.
+            val held = HeldAccountCheck()
+            s.heldAccountCheck.value = held
+            val answer = async { s.relay.allowLateSpeech(watchNode, clip) }
+            held.entered.await()
+            s.heldAccountCheck.value = null
+            s.latest.textInput()
+            held.release.complete(Unit)
+            assertFalse(answer.await(), "a start was granted although text was taken before the phone answered")
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip))
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun phoneTextAfterAGrantedStartRefusesTheNextClipOfThatReading() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, twoClips)
+            val (first, second) = s.offeredClips(2)
+            assertEquals(listOf(0 to 2, 1 to 2), listOf(first.index to first.count, second.index to second.count))
+            assertEquals(first.report, second.report)
+            // The phone has answered for the first clip: on the watch it sounds by now, or is about to.
+            assertTrue(s.relay.allowLateSpeech(watchNode, first))
+            s.latest.textInput()
+            assertFalse(s.relay.allowLateSpeech(watchNode, second), "the next clip was granted after newer phone input")
+            assertFalse(s.relay.allowLateSpeech(watchNode, first))
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun theClipsOfOneReadingAreGrantedOnceEachAndNeverAnEarlierOneAfterALater() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, twoClips)
+            val (first, second) = s.offeredClips(2)
+            assertFalse(s.relay.allowLateSpeech(watchNode, first.copy(index = 2)), "a clip outside its reading")
+            assertFalse(s.relay.allowLateSpeech(watchNode, first.copy(report = first.report + 1)), "a reading never offered")
+            assertTrue(s.relay.allowLateSpeech(watchNode, first))
+            assertFalse(s.relay.allowLateSpeech(watchNode, first), "the same start asked for again")
+            assertTrue(s.relay.allowLateSpeech(watchNode, second))
+            assertFalse(s.relay.allowLateSpeech(watchNode, second), "the same start asked for again")
+            assertFalse(s.relay.allowLateSpeech(watchNode, first), "an earlier clip after a later one")
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun aStartAskedForAfterTheSettingWentOffAndOnAgainIsRefused() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, "15 minutes have passed.")
+            val clip = s.offered()
+            changeAuthority(s, pairing = false)
+            assertEquals(null, s.latest.armedChat)
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip), "a clip offered under the earlier opt-in was granted")
         } finally { s.relay.close() }
     }
 
