@@ -624,6 +624,34 @@ class WatchLateSpeechTest {
         assertFalse(player.speaking.value)
     }
 
+    @Test fun afterThePhonesYesOnlyTheMutedRewindIsWaitedForAndInputTakenThenNoLongerStopsThatClip() {
+        var latest = true
+        var asked = 0
+        offer { asked++; latest }
+        val clip = clips.single() as RoutedLatePlayer
+        clip.setSeekDelay(-1) // The rewind ends when the test says so.
+        ready(clip)
+        assertEquals(1, asked)
+        assertFalse(clip.audible, "the clip sounded before it was back at its start")
+        // The stated limit of one request: the phone has answered, and what it takes from here on stops the next clip.
+        latest = false
+        clip.invokeSeekCompleteListener()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(clip.audible)
+        assertEquals(1, asked)
+    }
+
+    @Test fun aRewindThatDoesNotEndInTimeLetsThePermittedClipGoUnheard() {
+        offer()
+        val clip = clips.single() as RoutedLatePlayer
+        clip.setSeekDelay(-1)
+        ready(clip)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+        assertNotEquals(ShadowMediaPlayer.State.STARTED, clip.state, "the player was kept although its rewind never ended")
+        assertFalse(clip.audible)
+        assertFalse(player.speaking.value)
+    }
+
     @Test fun aLateClipFromAnotherPhoneAskChatOrOwnerIsNotQueuedNorOneWhoseOriginWasReplacedStarted() {
         val link = replyReceiver()
         val owner = WatchScope("https://gateway.example", "personal")
