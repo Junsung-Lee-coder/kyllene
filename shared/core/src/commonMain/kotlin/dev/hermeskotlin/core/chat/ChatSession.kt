@@ -188,15 +188,8 @@ class ChatSession(
     /** Incremented whenever an attach succeeds on any path, so [followLiveSessions] drops stale failure suppression. */
     @kotlin.concurrent.Volatile
     private var attachSuccessSeq = 0L
-    /**
-     * In-memory one-use speech owner; not part of the display state or transcript. [atDispatch] runs where this request's
-     * prompt, or an answer spoken in its turn, is handed to the gateway: past the send queue, [beforeDispatch] and a
-     * control it no longer owns, so never for one that isn't sent.
-     */
-    class ManualReply(
-        internal val atDispatch: (() -> Unit)? = null,
-        internal val beforeDispatch: (() -> Boolean)? = null,
-    ) {
+    /** In-memory one-use speech owner; not part of the display state or transcript. */
+    class ManualReply(internal val beforeDispatch: (() -> Boolean)? = null) {
         enum class Settlement { Shared, Pending, Settled, Uncertain, Overflow }
         internal val progress = MutableStateFlow(Settlement.Shared)
         val settlement: StateFlow<Settlement> = progress.asStateFlow()
@@ -656,7 +649,6 @@ class ChatSession(
                 }
             }
             if (manualReply?.beforeDispatch?.invoke() == false) throw CancellationException("Wake capture revoked before dispatch")
-            manualReply?.atDispatch?.invoke()
             beforeWatchSubmit?.invoke()
             submitted = true
             val result = client.request(
@@ -3000,10 +2992,8 @@ class ChatSession(
                 InputRequest.pendingControlRefusal(request, result)?.let { throw IllegalArgumentException(it) }
                 val runtimeId = liveRuntimeId(client) ?: if (guarded == null) ensureAttached(client) else return true
                 if (guarded != null && !ownsManualPrompt(guarded, request)) return true
-                manualReply?.atDispatch?.invoke()
                 client.request(method, InputRequest.pendingControlParams(request, runtimeId, result))
             } else {
-                manualReply?.atDispatch?.invoke()
                 client.respond(request.id, result)
             }
             _state.update { state -> state.copy(inputRequests = state.inputRequests.filterNot {

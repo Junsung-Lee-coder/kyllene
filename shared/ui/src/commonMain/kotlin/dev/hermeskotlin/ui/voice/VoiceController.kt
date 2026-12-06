@@ -229,32 +229,20 @@ class VoiceController(
 
     /**
      * A voice request is being sent in [session]: it's the latest input. A Talk request's chat has its later finals
-     * read; another voice chat's request (a chained chat or call) only counts as the newer input, arming nothing. So
-     * does a Talk request from a voice that started out of sight ([readsLaterFinals]), but only from where it is
-     * handed to the gateway ([retireAtDispatch]): until then it may never be sent.
+     * read; another voice chat's request (a chained chat or call), or one from a voice that started out of sight
+     * ([readsLaterFinals]), only counts as the newer input, arming nothing.
      */
     private suspend fun voiceRequest(session: ChatSession, gateway: GatewayUrl, profile: String?) {
         val reader = latestVoiceReplies ?: return
-        if (!_chat.value.manual) {
+        if (!_chat.value.manual || !readsLaterFinals) {
             voiceTicket = null
             reader.otherInput()
-            return
-        }
-        if (!readsLaterFinals) {
-            voiceTicket = null
             return
         }
         val ticket = reader.voiceInput()
         voiceTicket = ticket
         reader.follow(session, gateway, profile, ticket)
     }
-
-    /**
-     * For a voice that started out of sight: what its Talk request does to the late reader, run by the chat where the
-     * prompt or a spoken answer is handed to the gateway ([ChatSession.ManualReply]), past the send queue, the wake
-     * capture's last check and a question it no longer owns. Null for a voice whose requests arm their own reading.
-     */
-    private val retireAtDispatch: (() -> Unit)? = if (readsLaterFinals) null else ({ latestVoiceReplies?.otherInput() })
 
     /** The next recording ends on this quiet spell: it was started by the wake phrase. Once; null: none waiting. */
     private var wakeEndMs: Long? = null
@@ -657,7 +645,7 @@ class VoiceController(
                 val mayOpenQuestion = openingExistingQuestion || !session.usesCanonicalControls()
                 openingExistingQuestion = false
                 val turn = async {
-                    val reply = ChatSession.ManualReply(atDispatch = retireAtDispatch, beforeDispatch = beforeWakePrompt)
+                    val reply = ChatSession.ManualReply(beforeWakePrompt)
                     try {
                         converseOnce(session, gateway, profile, MANUAL_TALK, null, manualReply = reply, mayOpenQuestion = mayOpenQuestion)
                     } finally {

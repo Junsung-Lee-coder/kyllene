@@ -82,50 +82,6 @@ class ManualReplyConnectionTest {
     }
 
     @Test
-    fun whatARequestDoesAtDispatchRunsOnlyWhereItsPromptIsHandedToTheGateway() = runTest(timeout = 10.seconds) {
-        val (chat, gateway) = chat(canonical = true)
-        var dispatched = 0
-        // Revoked at the dispatch edge: not sent, so nothing is done for it.
-        val refused = ChatSession.ManualReply(atDispatch = { dispatched++ }) { false }
-        assertFailsWith<CancellationException> { chat.sendManual("Revoked before dispatch", refused) }
-        assertEquals(0, dispatched, "a request revoked before dispatch was treated as sent")
-        chat.takeManualFinal(refused)
-
-        // Authorized: once, before the prompt is on its way.
-        var sentBefore = -1
-        val owned = ChatSession.ManualReply(atDispatch = { sentBefore = gateway.sent("prompt.submit").size; dispatched++ }) { true }
-        assertTrue(chat.sendManual("One valid request", owned))
-        assertEquals(1, dispatched)
-        assertEquals(0, sentBefore, "it runs before the prompt goes, not after")
-        assertEquals(1, gateway.sent("prompt.submit").size)
-        chat.takeManualFinal(owned)
-    }
-
-    @Test
-    fun aSpokenAnswerCountsFromWhereItIsHandedToTheGatewayAndNeverForADiscardedControl() = runTest(timeout = 10.seconds) {
-        val request = InputRequest.Approval("srq-1", "ls", "List files", null, listOf(ApprovalChoice.Once, ApprovalChoice.Deny))
-        var dispatched = 0
-
-        // A control this request doesn't own (retired, or another turn's) is discarded unsent.
-        val (owning, _) = chat(canonical = true)
-        val owner = ChatSession.ManualReply(atDispatch = { dispatched++ })
-        assertEquals(true, owning.sendManual("Write the report", owner))
-        assertEquals(1, dispatched, "fixture: the prompt itself was handed over")
-        assertTrue(owning.answer(request, InputAnswers.approval(ApprovalChoice.Once), owner))
-        assertEquals(1, dispatched, "an answer discarded unsent was treated as sent")
-        owning.takeManualFinal(owner)
-
-        // Where a request doesn't own its controls the answer goes, and counts from there.
-        val (legacy, _) = chat(canonical = false)
-        val shared = ChatSession.ManualReply(atDispatch = { dispatched++ })
-        assertEquals(true, legacy.sendManual("Write the report", shared))
-        assertEquals(2, dispatched)
-        assertTrue(legacy.answer(request, InputAnswers.approval(ApprovalChoice.Once), shared))
-        assertEquals(3, dispatched)
-        legacy.takeManualFinal(shared)
-    }
-
-    @Test
     fun aCanonicalReceiptIsRetiredWhenTheLinkDropsAndItsLaterFinalIsNotTaken() = runTest(timeout = 10.seconds) {
         val (chat, gw) = chat(canonical = true)
         val owner = ChatSession.ManualReply()
