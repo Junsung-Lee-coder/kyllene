@@ -465,6 +465,72 @@ class WatchLateRepliesTest {
         } finally { s.relay.close() }
     }
 
+    @Test fun anAskStampedForALinkRetiredOnTheWayIsToldItFailedAndNothingIsDispatched() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val old = s.latest.phoneEpoch(watchNode)
+            // The watch committed this recording on the old link; that link is gone before its channel is read.
+            s.relay.expect()
+            changeAuthority(s, pairing = true)
+            s.beginRecorded(epoch = old)
+            s.relay.busy.first { !it }
+            runCurrent()
+            val told = s.outbox.replies().filter { it.askId == "review" }
+            assertEquals(listOf(ReplyPhase.Failed), told.map { it.phase }, "a refused ask ends with its own reply, once: the watch waits on nothing else")
+            assertEquals(1, told.single().seq, "newer than the watch's own first state of the ask")
+            assertNotNull(told.single().error)
+            assertEquals(0, s.transcriptionCount.value, "refused before speech transcription")
+            assertEquals(0, s.gateway.sent("prompt.submit").size)
+            assertEquals(null, s.relay.session.value)
+            assertEquals(null, s.latest.armedChat)
+            assertTrue(s.outbox.streams.value.isEmpty())
+        } finally { s.relay.close() }
+    }
+
+    @Test fun anAskWhoseLinkRetiresBeforeItsTurnBeginsIsToldItFailed() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            // Read off its channel on the current link; the watch drops off before the relay starts its turn.
+            s.beginRecorded()
+            s.relay.lateWatches(emptySet())
+            s.relay.busy.first { !it }
+            runCurrent()
+            val told = s.outbox.replies().filter { it.askId == "review" }
+            assertEquals(listOf(ReplyPhase.Failed), told.map { it.phase })
+            assertEquals(0, s.transcriptionCount.value)
+            assertEquals(0, s.gateway.sent("prompt.submit").size)
+            assertEquals(null, s.latest.armedChat)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun onlyARefusedAskTheWatchStillWaitsOnIsToldAndTheActiveAskGoesOn() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val old = s.latest.phoneEpoch(watchNode)
+            changeAuthority(s, pairing = true)
+            val fresh = s.refreshedPhoneEpoch()
+            s.beginRecorded(epoch = fresh, order = 10, dispatchEpoch = fresh)
+            val active = waitForTurn(s)
+            // Asked after the active one but stamped for the retired link: the watch waits on it. A lower ordinal was
+            // asked past on the watch too, and the active ask's own ordinal is that ask again: neither is owed a word.
+            listOf("newer" to WatchInput(old, 11, old), "older" to WatchInput(old, 9, fresh), "repeat" to WatchInput(fresh, 10, fresh)).forEach { (id, input) ->
+                val stale = WatchAsk(id, chatId = "old-chat", scope = watchScope, audioType = "audio/wav", input = input)
+                val (received, audio) = checkNotNull(RecordedAsk.read(RecordedAsk.write(stale, byteArrayOf(1))))
+                s.relay.ask(watchNode, received, audio)
+            }
+            runCurrent()
+            val told = s.outbox.replies().filter { it.askId != "review" }
+            assertEquals(listOf("newer"), told.map { it.askId })
+            assertEquals(ReplyPhase.Failed, told.single().phase)
+            assertEquals(1, s.transcriptionCount.value, "none of them reaches speech transcription")
+            assertTrue(s.relay.session.value === active && active.state.value.running, "the active ask may not be replaced or interrupted")
+            assertTrue(s.outbox.replies().none { it.askId == "review" && it.phase == ReplyPhase.Failed })
+            s.completeTurn()
+            s.relay.busy.first { !it }
+            assertTrue(s.outbox.replies().any { it.askId == "review" && it.phase == ReplyPhase.Done && it.text == "Set." })
+        } finally { s.relay.close() }
+    }
+
     @Test fun aFreshAskWithTheNewLinkStampCanArmAfterReconnect() = runTest(timeout = 10.seconds) {
         val s = rig()
         try {
