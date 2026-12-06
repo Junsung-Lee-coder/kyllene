@@ -15,6 +15,7 @@ import org.koin.core.module.dsl.viewModel
 import org.koin.core.module.dsl.viewModelOf
 import org.koin.core.qualifier.named
 import org.koin.dsl.module
+import dev.hermeskotlin.android.wake.PhoneWakeController
 
 /** Qualifier for the flavor-provided Wear OS [WatchOutbox] (`PhoneOutbox` in `full`, no-op in `foss`). */
 val wearOsOutbox = named("wearOsOutbox")
@@ -46,6 +47,8 @@ val wearModule = module {
             latestReplies = get<LatestVoiceReplies>(),
         )
     }
+    // The phone's wake phrase, in the app only.
+    single { PhoneWakeController(androidContext(), get(), get(), get()) }
     // The watch's live calls are kept with the phone's (LiveTranscripts).
     single { WatchCalls(get(), get(), get(), get(), get(), transcripts = get()) }
     single { WearRequests(get(), get()) }

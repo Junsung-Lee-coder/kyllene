@@ -95,4 +95,16 @@
     <!-- Fork: background results read aloud -->
     <string name="settings_read_background_results">Háttéreredmények felolvasása</string>
     <string name="settings_read_background_results_detail">Ha a legutóbbi kérésedet a „Beszéd” gombbal küldted a telefonodon vagy az órádon, az adott csevegésbe később érkező eredmények, például az emlékeztetők, egyszer megszólalnak azon az eszközön. Az órán ehhez kapcsold be a „Felolvasás” beállítást. Ha bármelyik eszközön szöveget küldesz, az új felolvasások szünetelnek, amíg újra a „Beszéd” gombot használod.</string>
+<!-- The wake phrase -->
+    <string name="settings_phone_wake">Ébresztőkifejezés a telefonon</string>
+    <string name="settings_phone_wake_detail">Csak 5 másodpercig figyel, amikor egy csevegés megnyílik, a telefon beszédfelismerésével. Soha nem a háttérben vagy kikapcsolt képernyővel. Az Android eszközön futó felismerője nélkül az eszköz felismerőszolgáltatása működik, amely a hálózatot is használhatja: az offline működés nem garantált.</string>
+    <string name="settings_watch_wake">Ébresztőkifejezés az órán</string>
+    <string name="settings_watch_wake_detail">Csak 5 másodpercig figyel, amikor az óra képernyője bekapcsol nyitott alkalmazással, az óra beszédfelismerésével. Az Android eszközön futó felismerője nélkül az eszköz felismerőszolgáltatása működik, amely a hálózatot is használhatja: az offline működés nem garantált.</string>
+    <string name="settings_wake_phrases">Ébresztőkifejezések</string>
+    <string name="settings_wake_phrases_detail">Szóközzel elválasztva; a * egy szón belüli karaktereket helyettesít. Üresen sem a telefon, sem az óra nem figyel, akkor sem, ha a kapcsolója be van kapcsolva.</string>
+    <string name="settings_wake_save">Kifejezések mentése</string>
+    <string name="settings_wake_end">Vége csend után</string>
+    <string name="settings_wake_end_detail">Csak ébresztőkifejezéssel indított kérésekhez.</string>
+    <string name="settings_wake_seconds">%1$s másodperc</string>
+    <string name="settings_wake_state_no_microphone">Engedélyezd a mikrofont a telefon ébresztőkifejezésének bekapcsolásához.</string>
 </resources>

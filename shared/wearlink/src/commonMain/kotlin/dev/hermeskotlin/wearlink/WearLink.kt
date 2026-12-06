@@ -20,6 +20,9 @@ object WearPaths {
     /** Watch → phone: a [WatchStop], to end the running turn. */
     const val STOP = "/herald/stop"
 
+    /** The watch heard its wake phrase: a [WakeClaim], asked and answered (WakeWord.kt). Older phones ignore it. */
+    const val WAKE_CLAIM = "/herald/wake/claim"
+
     /** Watch → phone: an optional [ChatListRequest] for the recent chats. Phone → watch: a [ChatList]. */
     const val CHATS = "/herald/chats"
 
@@ -352,6 +355,8 @@ data class PhoneStatus(
     val accent: WatchAccent? = null,
     /** Process and Phone input revision, echoed from the Watch's send intent, not refreshed as its upload waits. */
     val lateEpoch: String? = null,
+    /** The watch's wake phrase settings; null says nothing (an older phone), and the watch keeps its own. */
+    val wake: WatchWakeSettings? = null,
 )
 
 /*

@@ -95,4 +95,16 @@
     <!-- Fork: background results read aloud -->
     <string name="settings_read_background_results">Hintergrundergebnisse vorlesen</string>
     <string name="settings_read_background_results_detail">Wenn du deine letzte Anfrage mit „Sprechen“ auf deinem Handy oder deiner Uhr gesendet hast, werden spätere Ergebnisse in diesem Chat, etwa Erinnerungen, einmal auf diesem Gerät vorgelesen. Auf der Uhr muss „Vorlesen“ eingeschaltet sein. Wenn du auf einem der Geräte Text sendest, werden keine weiteren Ergebnisse vorgelesen, bis du wieder „Sprechen“ verwendest.</string>
+<!-- The wake phrase -->
+    <string name="settings_phone_wake">Aktivierungswort am Telefon</string>
+    <string name="settings_phone_wake_detail">Hört nur 5 Sekunden lang zu, wenn ein Chat geöffnet wird, mit der Spracherkennung dieses Telefons. Nie im Hintergrund oder bei ausgeschaltetem Bildschirm. Ohne den On-Device-Erkenner von Android wird der Erkennungsdienst des Geräts verwendet, der das Netzwerk nutzen kann: Offline ist nicht garantiert.</string>
+    <string name="settings_watch_wake">Aktivierungswort an der Uhr</string>
+    <string name="settings_watch_wake_detail">Hört nur 5 Sekunden lang zu, wenn der Bildschirm der Uhr bei geöffneter App angeht, mit der Spracherkennung der Uhr. Ohne den On-Device-Erkenner von Android wird der Erkennungsdienst des Geräts verwendet, der das Netzwerk nutzen kann: Offline ist nicht garantiert.</string>
+    <string name="settings_wake_phrases">Aktivierungswörter</string>
+    <string name="settings_wake_phrases_detail">Durch Leerzeichen getrennt; * steht für Zeichen innerhalb eines Worts. Leer hört weder das Telefon noch die Uhr zu, auch wenn der Schalter an ist.</string>
+    <string name="settings_wake_save">Wörter speichern</string>
+    <string name="settings_wake_end">Ende nach Stille</string>
+    <string name="settings_wake_end_detail">Nur für Anfragen, die ein Aktivierungswort gestartet hat.</string>
+    <string name="settings_wake_seconds">%1$s Sekunden</string>
+    <string name="settings_wake_state_no_microphone">Erlaube das Mikrofon, um das Aktivierungswort am Telefon einzuschalten.</string>
 </resources>

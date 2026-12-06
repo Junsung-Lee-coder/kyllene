@@ -95,4 +95,16 @@
     <!-- Fork: background results read aloud -->
     <string name="settings_read_background_results">Ler resultados em segundo plano em voz alta</string>
     <string name="settings_read_background_results_detail">Se você enviou seu último pedido com “Falar” no celular ou no relógio, os resultados que chegarem depois à conversa, como lembretes, serão lidos uma vez nesse dispositivo. No relógio, a opção “Ler em voz alta” precisa estar ativada. Enviar texto em qualquer um dos dispositivos pausa novas leituras até você usar “Falar” de novo.</string>
+<!-- The wake phrase -->
+    <string name="settings_phone_wake">Frase de ativação no celular</string>
+    <string name="settings_phone_wake_detail">Ouve só por 5 segundos quando uma conversa abre, com o reconhecimento de voz deste celular. Nunca em segundo plano nem com a tela desligada. Sem o reconhecedor no dispositivo do Android, é usado o serviço de reconhecimento do aparelho, que pode usar a rede: o funcionamento offline não é garantido.</string>
+    <string name="settings_watch_wake">Frase de ativação no relógio</string>
+    <string name="settings_watch_wake_detail">Ouve só por 5 segundos quando a tela do relógio acende com o app aberto, com o reconhecimento de voz do relógio. Sem o reconhecedor no dispositivo do Android, é usado o serviço de reconhecimento do aparelho, que pode usar a rede: o funcionamento offline não é garantido.</string>
+    <string name="settings_wake_phrases">Frases de ativação</string>
+    <string name="settings_wake_phrases_detail">Separadas por espaços; * corresponde a caracteres dentro de uma palavra. Em branco, nem o celular nem o relógio ouvem, mesmo com a chave ligada.</string>
+    <string name="settings_wake_save">Salvar frases</string>
+    <string name="settings_wake_end">Terminar após silêncio</string>
+    <string name="settings_wake_end_detail">Só para pedidos iniciados por uma frase de ativação.</string>
+    <string name="settings_wake_seconds">%1$s segundos</string>
+    <string name="settings_wake_state_no_microphone">Permita o microfone para ligar a frase de ativação do celular.</string>
 </resources>
