@@ -121,7 +121,7 @@ class LatestVoiceReplies(
     }
 
     private data class WatchClock(val link: String, val order: Long = 0, val askId: String? = null)
-    /** [taken]: the highest ordinal this process took an Ask at from each node it stamped; kept when a link retires. */
+    /** [taken]: the highest ordinal this process took an Ask at from each node it stamped, 0 for none; kept when a link retires. */
     private data class Inputs(val latest: Long = 0, val phone: Long = 0, val dispatch: Long = 0,
                               val watches: Map<String, WatchClock> = emptyMap(),
                               val taken: Map<String, Long> = emptyMap())
@@ -143,7 +143,8 @@ class LatestVoiceReplies(
             if (held != null) return "$process:${was.phone}:${held.link}"
             val clock = WatchClock(Uuid.random().toString())
             val watches = (was.watches + (node to clock)).entries.toList().takeLast(16).associate { it.toPair() }
-            val taken = (was.taken + (node to (was.taken[node] ?: 0L))).entries.toList().takeLast(16).associate { it.toPair() }
+            // Never dropped, unlike a clock: without it nothing shows what was taken on this node's retired links.
+            val taken = if (node in was.taken) was.taken else was.taken + (node to 0L)
             if (inputs.compareAndSet(was, was.copy(watches = watches, taken = taken))) return "$process:${was.phone}:${clock.link}"
         }
     }
