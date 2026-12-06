@@ -717,6 +717,36 @@ class WatchLateRepliesTest {
         } finally { s.relay.close() }
     }
 
+    @Test fun anUncertainAskWhoseEndWasMissedNeverShowsTheNextTurnsWords() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val chat = queuedBehindAnotherTurn(s)
+            s.gateway.socket.push(stamped("message.complete", "other", 2, """{"admission_id":"other","text":"Other.","status":"complete"}"""))
+            chat.state.first { !it.running }
+            s.gateway.socket.push(stamped("message.start", "own", 3, "{}"))
+            s.gateway.socket.push(stamped("message.delta", "own", 3, """{"text":"Own words"}"""))
+            chat.state.first { state -> state.messages.any { it is ChatMessage.Assistant && it.text.contains("Own words") } }
+            advanceTimeBy(1_000)
+            runCurrent()
+            assertTrue(s.outbox.replies().any { it.askId == "review" && it.text.contains("Own words") },
+                "fixture: its own turn's words stream while it is the turn shown")
+            val before = s.outbox.replies().size
+
+            // Its own end is lost; the next turn starts before its prompt is shown and streams into the open reply.
+            s.gateway.socket.push(stamped("message.start", "next", 4, "{}"))
+            s.gateway.socket.push(stamped("message.delta", "next", 4, """{"text":" Foreign words"}"""))
+            chat.state.first { state -> state.messages.any { it is ChatMessage.Assistant && it.text.contains("Foreign words") } }
+            advanceTimeBy(1_000)
+            runCurrent()
+            val after = s.outbox.replies().drop(before).filter { it.askId == "review" }
+            assertTrue(after.none { it.text.contains("Foreign words") }, "another turn's words are never this ask's")
+            assertTrue(after.all { it.activity == null }, "another turn's steps are never this ask's")
+            assertEquals(ReplyPhase.Working, s.outbox.replies().last { it.askId == "review" }.phase,
+                "where the chat stands is still told")
+            s.assertStillAnswering("another turn's start is not this ask's end")
+        } finally { s.relay.close() }
+    }
+
     @Test fun anUncertainQueuedAskCancelledBeforeItRanEndsWithoutTheTurnAheadsReply() = runTest(timeout = 10.seconds) {
         val s = rig()
         try {

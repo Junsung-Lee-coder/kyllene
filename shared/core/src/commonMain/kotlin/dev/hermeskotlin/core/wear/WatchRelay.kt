@@ -790,6 +790,12 @@ class WatchRelay(
                     ) tell(last.copy(phase = progress.phase, chatId = progress.chatId, title = progress.title,
                         text = progress.text, activity = progress.activity, model = progress.model,
                         contextPercent = progress.contextPercent))
+                    else if (uncertain(progressOwner)) {
+                        // Not provably its own turn: where things stand, never another turn's words or steps.
+                        val status = last.copy(phase = progress.phase, chatId = progress.chatId, title = progress.title,
+                            activity = null, model = progress.model, contextPercent = progress.contextPercent)
+                        if (status != last) tell(status)
+                    }
                     delay(UPDATE_EVERY_MS)
                 }
             }
@@ -858,10 +864,13 @@ class WatchRelay(
     private fun uncertain(settlement: ChatSession.ManualReply.Settlement) =
         settlement == ChatSession.ManualReply.Settlement.Uncertain || settlement == ChatSession.ManualReply.Settlement.Overflow
 
-    /** Whether the chat's turn as shown is the dispatched ask's own: seen starting by its admission, not ended, its prompt the newest. */
+    /**
+     * Whether the chat's turn as shown is the dispatched ask's own: seen starting by its admission, not ended, no other
+     * start or reattach since (its end may have been missed), its prompt the newest.
+     */
     private fun ownTurnShown(state: ChatState, own: ChatSession.DispatchedTurn): Boolean {
         val admission = own.admission ?: return false
-        if (!own.started || own.terminal != null) return false
+        if (!own.started || own.terminal != null || own.superseded) return false
         return (state.messages.lastOrNull { it is ChatMessage.User } as? ChatMessage.User)?.admissionId == admission
     }
 
