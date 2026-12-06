@@ -94,14 +94,36 @@ class ManualReplyConnectionTest {
         assertEquals(0, dispatched, "a request revoked before dispatch was treated as sent")
         chat.takeManualFinal(refused)
 
-        // Authorized: once, before the prompt is on its way.
+        // Authorized: once, when the prompt is on the socket.
         var sentBefore = -1
         val owned = ChatSession.ManualReply(atDispatch = { sentBefore = gateway.sent("prompt.submit").size; dispatched++ }) { true }
         assertTrue(chat.sendManual("One valid request", owned))
         assertEquals(1, dispatched)
-        assertEquals(0, sentBefore, "it runs before the prompt goes, not after")
+        assertEquals(1, sentBefore, "it runs once the prompt has gone onto the socket, not before")
         assertEquals(1, gateway.sent("prompt.submit").size)
         chat.takeManualFinal(owned)
+    }
+
+    @Test
+    fun whatARequestDoesAtDispatchIsDoneOnceItsPromptIsOnTheSocketThoughNoAnswerComes() = runTest(timeout = 10.seconds) {
+        val (chat, gateway) = chat(canonical = true)
+        val received = CompletableDeferred<FakeGateway.Call>()
+        val answer = gateway.answer
+        gateway.answer = { call ->
+            if (call.method == "prompt.submit") {
+                received.complete(call)
+                null // The gateway has the prompt and says nothing yet.
+            } else answer(call)
+        }
+        var dispatched = 0
+        val owner = ChatSession.ManualReply(atDispatch = { dispatched++ })
+        val sending = async { chat.sendManual("Dim the lights", owner) }
+        received.await()
+        assertFalse(sending.isCompleted)
+        assertEquals(1, dispatched, "a prompt the gateway has is sent, whether or not its answer comes")
+        sending.cancelAndJoin()
+        assertEquals(1, dispatched)
+        chat.takeManualFinal(owner)
     }
 
     @Test

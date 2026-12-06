@@ -11,6 +11,7 @@ import dev.hermeskotlin.core.rpc.JsonRpcClient
 import dev.hermeskotlin.core.rpc.ResumeBoundary
 import dev.hermeskotlin.core.rpc.RpcException
 import dev.hermeskotlin.core.rpc.RpcTimeoutException
+import dev.hermeskotlin.core.rpc.SendEdge
 import dev.hermeskotlin.core.sessions.ActiveSessions
 import dev.hermeskotlin.core.sessions.LiveSessions
 import dev.hermeskotlin.core.sessions.LiveStatus
@@ -189,9 +190,10 @@ class ChatSession(
     @kotlin.concurrent.Volatile
     private var attachSuccessSeq = 0L
     /**
-     * In-memory one-use speech owner; not part of the display state or transcript. [atDispatch] runs where this request's
-     * prompt, or an answer spoken in its turn, is handed to the gateway: past the send queue, [beforeDispatch] and a
-     * control it no longer owns, so never for one that isn't sent.
+     * In-memory one-use speech owner; not part of the display state or transcript. [atDispatch] runs once this request's
+     * prompt, or an answer spoken in its turn, has gone onto the gateway's socket ([SendEdge]): past the send queue and
+     * the frame's turn at the socket, where [beforeDispatch], or whether it still owns the control, is asked once more.
+     * So never for one that isn't sent.
      */
     class ManualReply(
         internal val atDispatch: (() -> Unit)? = null,
@@ -620,6 +622,9 @@ class ChatSession(
         val files = resent.toMutableList()
         // Staged images (path + mime) for session-authority prompt.submit `attachments`, kept for a resend.
         val stagedImages = resentImages.toMutableList()
+        // What a request does at dispatch waits for the prompt to be on the socket, with its last check asked again there.
+        val beforeDispatch = manualReply?.beforeDispatch
+        val edge = manualReply?.atDispatch?.let { gone -> SendEdge({ beforeDispatch?.invoke() != false }, gone) }
         return try {
             // The composer holds files to this size; checked before any goes, so none is uploaded for nothing.
             attachments.firstOrNull { it.size > OutgoingAttachment.MAX_BYTES }?.let {
@@ -656,10 +661,9 @@ class ChatSession(
                 }
             }
             if (manualReply?.beforeDispatch?.invoke() == false) throw CancellationException("Wake capture revoked before dispatch")
-            manualReply?.atDispatch?.invoke()
             beforeWatchSubmit?.invoke()
             submitted = true
-            val result = client.request(
+            val result = client.requestAtEdge(
                 "prompt.submit",
                 buildJsonObject {
                     put("session_id", runtimeId)
@@ -682,6 +686,7 @@ class ChatSession(
                         if (voiceLive.context.isNotBlank()) put("voice_context", voiceLive.context)
                     }
                 },
+                edge,
             ) as? JsonObject
             result.long("execution_generation")?.let { seen -> executionGeneration = maxOf(executionGeneration ?: seen, seen) }
             rowExists = true
@@ -737,7 +742,8 @@ class ChatSession(
             }
             SendOutcome.Sent
         } catch (e: CancellationException) {
-            if (!submitted && manualReply?.beforeDispatch != null) {
+            // Revoked at the socket is revoked before dispatch: nothing went.
+            if ((!submitted || edge?.refused == true) && manualReply?.beforeDispatch != null) {
                 ownTurnsPending = (ownTurnsPending - 1).coerceAtLeast(0)
                 _state.update { it.copy(messages = it.messages.filterNot { message -> message.key == key }) }
             }
@@ -2992,6 +2998,8 @@ class ChatSession(
             _state.update { it.copy(error = "Not connected to the gateway. Answer again once it reconnects.") }
             return false
         }
+        // What a request does at dispatch waits for the answer to be on the socket, with its ownership asked again there.
+        val edge = manualReply?.atDispatch?.let { gone -> SendEdge({ guarded == null || ownsManualPrompt(guarded, request) }, gone) }
         return try {
             val delivery = request.delivery
             val method = InputRequest.respondMethod(request)
@@ -3000,17 +3008,16 @@ class ChatSession(
                 InputRequest.pendingControlRefusal(request, result)?.let { throw IllegalArgumentException(it) }
                 val runtimeId = liveRuntimeId(client) ?: if (guarded == null) ensureAttached(client) else return true
                 if (guarded != null && !ownsManualPrompt(guarded, request)) return true
-                manualReply?.atDispatch?.invoke()
-                client.request(method, InputRequest.pendingControlParams(request, runtimeId, result))
+                client.requestAtEdge(method, InputRequest.pendingControlParams(request, runtimeId, result), edge)
             } else {
-                manualReply?.atDispatch?.invoke()
-                client.respond(request.id, result)
+                client.respondAtEdge(request.id, result, edge)
             }
             _state.update { state -> state.copy(inputRequests = state.inputRequests.filterNot {
                 if (guarded == null) it.id == request.id else it == request
             }) }
             true
         } catch (e: CancellationException) {
+            if (edge?.refused == true) return true // retired at the socket, not sent
             throw e
         } catch (e: Exception) {
             _state.update { it.copy(error = e.message ?: "Couldn't send the answer.") }
