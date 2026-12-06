@@ -1009,6 +1009,8 @@ class WatchLink(
                 capture == null && !hiddenCapture() && _call.value?.active != true && store.speak.value &&
                 origin.matches(sourceNode, phoneNode, clip, store.chat.value, _turn.value)
             if (!current()) return@launch
+            // The player asks this last, muted on its verified route: the phone refuses a clip whose request newer
+            // input retired before it answers. No answer in time, or any other than its yes, is a refusal too.
             speech.lateClip("late:${clip.askId}:${clip.report}", clip.index, clip.count, clip.mimeType, audio, origin.route, scope, ::current) {
                 withTimeoutOrNull(5_000) {
                     if (phoneNow() != origin.node || !current()) return@withTimeoutOrNull false

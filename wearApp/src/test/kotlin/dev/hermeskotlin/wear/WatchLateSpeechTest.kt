@@ -331,26 +331,27 @@ class WatchLateSpeechTest {
     @Test fun aClipDoesNotStartWithoutAFreshPhonePermit() {
         val permit = CompletableDeferred<Boolean>()
         offer { permit.await() }
-        val clip = clips.single()
+        val clip = clips.single() as RoutedLatePlayer
         ready(clip)
-        assertNotEquals(ShadowMediaPlayer.State.STARTED, clip.state)
+        // Muted on its route by now, which is found before the phone is asked: nothing of it is heard.
+        assertFalse(clip.audible)
         permit.complete(false)
         shadowOf(Looper.getMainLooper()).idle()
         assertNotEquals(ShadowMediaPlayer.State.STARTED, clip.state)
-        assertEquals(0, selection)
+        assertFalse(clip.audible)
     }
 
     @Test fun localTextBeforeThePhonesAnswerRefusesEvenAnOldPositivePermit() {
         val permit = CompletableDeferred<Boolean>()
         offer { permit.await() }
-        val clip = clips.single()
+        val clip = clips.single() as RoutedLatePlayer
         ready(clip)
         current = false
         player.textInput()
         permit.complete(true)
         shadowOf(Looper.getMainLooper()).idle()
         assertNotEquals(ShadowMediaPlayer.State.STARTED, clip.state)
-        assertEquals(0, selection)
+        assertFalse(clip.audible)
     }
 
     @Test fun losingTheExpectedRouteBeforeStartDoesNotChooseAnotherOutput() {

@@ -367,12 +367,18 @@ class SpeechOut internal constructor(
                     permission = late.scope.launch(Dispatchers.Main.immediate) {
                         try {
                             if (player !== media) return@launch
-                            val permitted = late.current() && late.permit()
-                            if (player !== media) return@launch
                             val route = routes().firstOrNull { late.route.matches(it) }
-                            if (!permitted || !late.current() || route == null || !canVerifyOutput(late.route) ||
-                                !selectOutput(media, route) || !prepareOnRoute(media, late)
-                            ) {
+                            // Muted, the player finds its route first. The phone is asked only then: what it answered
+                            // before the route was known could be out of date by the time the clip sounds.
+                            val routed = late.current() && route != null && canVerifyOutput(late.route) &&
+                                selectOutput(media, route) && prepareOnRoute(media, late)
+                            if (player !== media) return@launch
+                            val permitted = routed && late.current() && late.permit()
+                            if (player !== media) return@launch
+                            // After the phone's yes only the muted rewind is waited for. The yes can't be made one
+                            // with the start: newer input on the phone from here on may find this clip about to sound
+                            // or sounding, and then stops the next one, never this one.
+                            if (!permitted || !late.current() || !rewind(media)) {
                                 if (player !== media) return@launch
                                 clearReply()
                                 pump()
@@ -385,6 +391,7 @@ class SpeechOut internal constructor(
                                 pump()
                                 return@launch
                             }
+                            media.isLooping = false
                             sounded = true
                             media.setVolume(1f, 1f)
                             speakingNow(true)
@@ -400,7 +407,10 @@ class SpeechOut internal constructor(
         }
     }
 
-    /** Android only reports the actual route while playing. Start muted, verify, and rewind while still muted. */
+    /**
+     * Android only reports the actual route while playing. Start muted and verify; it stays muted and playing while
+     * the phone is asked, and [rewind] comes after that.
+     */
     private suspend fun prepareOnRoute(media: MediaPlayer, late: LateStart): Boolean {
         val manager = audioManager ?: return false
         fun checkRoute() {
@@ -416,6 +426,8 @@ class SpeechOut internal constructor(
             override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = checkRoute()
         }
         media.setVolume(0f, 0f)
+        // Round again while muted: a short clip must not end unheard while the phone is asked.
+        media.isLooping = true
         releaseRouting = {
             runCatching { media.removeOnRoutingChangedListener(routing) }
             runCatching { manager.unregisterAudioDeviceCallback(devices) }
@@ -425,15 +437,19 @@ class SpeechOut internal constructor(
         media.start()
         return withTimeoutOrNull(ROUTING_WITHIN_MS) {
             while (player === media && late.current() && routedTo(media, late.route) == null) delay(20)
-            if (player !== media || !late.current() || routedTo(media, late.route) != true) return@withTimeoutOrNull false
-            suspendCancellableCoroutine { ready ->
-                media.setOnSeekCompleteListener {
-                    if (ready.isActive) ready.resume(true)
-                }
-                media.seekTo(0L, MediaPlayer.SEEK_PREVIOUS_SYNC)
-            }
+            player === media && late.current() && routedTo(media, late.route) == true
         } == true
     }
+
+    /** Back to the clip's first sound, still muted and playing: the last thing waited for before it sounds. */
+    private suspend fun rewind(media: MediaPlayer): Boolean = withTimeoutOrNull(ROUTING_WITHIN_MS) {
+        suspendCancellableCoroutine<Boolean> { ready ->
+            media.setOnSeekCompleteListener {
+                if (ready.isActive) ready.resume(true)
+            }
+            media.seekTo(0L, MediaPlayer.SEEK_PREVIOUS_SYNC)
+        }
+    } == true
 
     /** null: the platform hasn't reported a route yet. False: an ambiguous or different route. */
     private fun routedTo(media: MediaPlayer, route: WatchAudioRoute): Boolean? {

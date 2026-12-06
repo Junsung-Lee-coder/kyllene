@@ -277,6 +277,12 @@ class LatestVoiceReplies(
         if (entry.watch?.let(matches) == true) off(entry)
     }
 
+    /**
+     * The Watch asks this for one clip as the last thing before it lets it sound. The answer is the last look at the
+     * inputs and the slot, after every wait here, and a newer input changes those first: one taken before that look
+     * refuses the clip. One taken after it finds the answer on its way and that clip about to sound or sounding; as
+     * on the phone, it then stops the next clip, never that one.
+     */
     internal suspend fun allowWatchStart(node: String, clip: LateWatchClip): Boolean {
         val entry = slot.value ?: return false
         val watch = entry.watch ?: return false
