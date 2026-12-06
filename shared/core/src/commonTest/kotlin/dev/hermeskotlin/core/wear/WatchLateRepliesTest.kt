@@ -645,6 +645,9 @@ class WatchLateRepliesTest {
         """{"jsonrpc":"2.0","method":"event","params":{"type":"message.complete","session_id":"rt1","admission_id":"$admission",""" +
             """"authority_epoch":1,"payload":{"admission_id":"$admission","outcome":"cancelled","status":"cancelled"}}}"""
 
+    /** Queued ends pushed before the ACK: twice the pre-ACK receipt cap, so the exact receipt must overflow. */
+    private val preAckFlood = 16
+
     /**
      * The recorded ask is admitted ("own") while another turn ("other") runs, and more queued ends arrive before its
      * ACK than the exact receipt keeps, so the receipt is Overflow: the relay follows it as an ordinary dispatched turn.
@@ -663,7 +666,9 @@ class WatchLateRepliesTest {
         val chat = s.relay.session.filterNotNull().first()
         s.gateway.socket.push(stamped("message.start", "other", 2, "{}"))
         chat.state.first { it.running }
-        repeat(ChatSession.MANUAL_PRE_ACK_TERMINALS + 1) { s.gateway.socket.push(cancelledQueued("gone-$it")) }
+        // A bounded flood of distinct queued ends before the ACK, well past the protocol's pre-ACK cap (8 today):
+        // once over the cap the receipt stays Overflow, so the exact cap value does not matter here.
+        repeat(preAckFlood) { s.gateway.socket.push(cancelledQueued("gone-$it")) }
         runCurrent()
         submit.socket.push(submit.reply("""{"admission_id":"own","status":"queued","authority_epoch":1}"""))
         runCurrent()
