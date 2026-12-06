@@ -781,19 +781,20 @@ class WatchRelay(
             session.state.value.storedSessionId?.let(::holdChat)
 
             // The reply as it streams, a few times a second at most. Join before the final message owns the sequence.
+            // Keyed on the receipt too: a downgrade with no new chat state still takes the words down at once.
             val streaming = scope.launch {
-                session.state.map(::progressOf).distinctUntilChanged().conflate().collect { progress ->
-                    val progressOwner = receipt.settlement.value
+                combine(session.state.map(::progressOf), receipt.settlement) { progress, owner -> progress to owner }
+                    .distinctUntilChanged().conflate().collect { (progress, progressOwner) ->
                     if (progressOwner == ChatSession.ManualReply.Settlement.Pending ||
-                        progressOwner == ChatSession.ManualReply.Settlement.Shared ||
-                        uncertain(progressOwner) && ownTurnShown(session.state.value, receipt.dispatched.value)
+                        progressOwner == ChatSession.ManualReply.Settlement.Shared
                     ) tell(last.copy(phase = progress.phase, chatId = progress.chatId, title = progress.title,
                         text = progress.text, activity = progress.activity, model = progress.model,
                         contextPercent = progress.contextPercent))
                     else if (uncertain(progressOwner)) {
-                        // Not provably its own turn: where things stand, never another turn's words or steps.
+                        // The chat's turn as shown is never provably its own: where things stand only, no words or
+                        // steps until its own final, told by its identity.
                         val status = last.copy(phase = progress.phase, chatId = progress.chatId, title = progress.title,
-                            activity = null, model = progress.model, contextPercent = progress.contextPercent)
+                            text = "", activity = null, model = progress.model, contextPercent = progress.contextPercent)
                         if (status != last) tell(status)
                     }
                     delay(UPDATE_EVERY_MS)
@@ -863,16 +864,6 @@ class WatchRelay(
 
     private fun uncertain(settlement: ChatSession.ManualReply.Settlement) =
         settlement == ChatSession.ManualReply.Settlement.Uncertain || settlement == ChatSession.ManualReply.Settlement.Overflow
-
-    /**
-     * Whether the chat's turn as shown is the dispatched ask's own: seen starting by its admission, not ended, no other
-     * start or reattach since (its end may have been missed), its prompt the newest.
-     */
-    private fun ownTurnShown(state: ChatState, own: ChatSession.DispatchedTurn): Boolean {
-        val admission = own.admission ?: return false
-        if (!own.started || own.terminal != null || own.superseded) return false
-        return (state.messages.lastOrNull { it is ChatMessage.User } as? ChatMessage.User)?.admissionId == admission
-    }
 
     private class Followed(val running: Boolean, val terminal: ChatSession.ManualTerminal?)
 

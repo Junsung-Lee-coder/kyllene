@@ -717,7 +717,7 @@ class WatchLateRepliesTest {
         } finally { s.relay.close() }
     }
 
-    @Test fun anUncertainAskWhoseEndWasMissedNeverShowsTheNextTurnsWords() = runTest(timeout = 10.seconds) {
+    @Test fun anUncertainAskStreamsNoChatWordsAndEndsOnceWithItsOwnFinal() = runTest(timeout = 10.seconds) {
         val s = rig()
         try {
             val chat = queuedBehindAnotherTurn(s)
@@ -728,22 +728,35 @@ class WatchLateRepliesTest {
             chat.state.first { state -> state.messages.any { it is ChatMessage.Assistant && it.text.contains("Own words") } }
             advanceTimeBy(1_000)
             runCurrent()
-            assertTrue(s.outbox.replies().any { it.askId == "review" && it.text.contains("Own words") },
-                "fixture: its own turn's words stream while it is the turn shown")
-            val before = s.outbox.replies().size
+            // Even its own turn's words wait for its final: the chat's turn as shown is never provably its own.
+            assertTrue(s.outbox.replies().none { it.askId == "review" && it.text.contains("Own words") },
+                "an uncertain ask streams no chat text")
 
-            // Its own end is lost; the next turn starts before its prompt is shown and streams into the open reply.
+            // Its own end is missed in the chat; the next turn starts and streams into the open reply.
             s.gateway.socket.push(stamped("message.start", "next", 4, "{}"))
             s.gateway.socket.push(stamped("message.delta", "next", 4, """{"text":" Foreign words"}"""))
             chat.state.first { state -> state.messages.any { it is ChatMessage.Assistant && it.text.contains("Foreign words") } }
             advanceTimeBy(1_000)
             runCurrent()
-            val after = s.outbox.replies().drop(before).filter { it.askId == "review" }
-            assertTrue(after.none { it.text.contains("Foreign words") }, "another turn's words are never this ask's")
-            assertTrue(after.all { it.activity == null }, "another turn's steps are never this ask's")
-            assertEquals(ReplyPhase.Working, s.outbox.replies().last { it.askId == "review" }.phase,
-                "where the chat stands is still told")
+            val waiting = s.outbox.replies().filter { it.askId == "review" }
+            assertTrue(waiting.none { it.text.contains("Own words") || it.text.contains("Foreign words") },
+                "no chat words while uncertain, its own or another turn's")
+            assertTrue(waiting.all { it.activity == null }, "no chat steps while uncertain")
+            assertEquals(ReplyPhase.Working, waiting.last().phase, "where the chat stands is still told")
             s.assertStillAnswering("another turn's start is not this ask's end")
+
+            // Its own final, told by its identity, is the one reply it ends with.
+            s.gateway.socket.push(stamped("message.complete", "own", 3, """{"admission_id":"own","text":"Set.","status":"complete"}"""))
+            s.relay.busy.first { !it }
+            val replies = s.outbox.replies().filter { it.askId == "review" }
+            assertTrue(replies.none { it.phase == ReplyPhase.Failed })
+            assertTrue(replies.none { it.text.contains("Own words") || it.text.contains("Foreign words") || it.text.contains("Other.") })
+            val done = replies.single { it.phase == ReplyPhase.Done }
+            assertEquals("Set.", done.text)
+            assertEquals(ReplySpeech.Coming, done.speech)
+            assertEquals(listOf("Set."), s.speakBodies.value)
+            assertEquals(listOf(WearPaths.speechPath("review", 0, 1, "audio/mpeg")), s.outbox.streams.value.map { it.path })
+            assertEquals(1, s.gateway.sent("prompt.submit").size)
         } finally { s.relay.close() }
     }
 

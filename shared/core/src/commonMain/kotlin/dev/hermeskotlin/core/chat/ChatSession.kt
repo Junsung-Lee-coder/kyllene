@@ -205,16 +205,11 @@ class ChatSession(
         internal val dispatched: StateFlow<DispatchedTurn> = dispatchedTurn.asStateFlow()
     }
 
-    /**
-     * [ManualReply.dispatched]: the admission it was given, whether its own turn was seen starting, and its own end.
-     * [superseded]: since its own start, another start (another admission's, or one with no identity) or a reattach
-     * was seen, so the turn the chat shows may no longer be its own. Says nothing about its end.
-     */
+    /** [ManualReply.dispatched]: the admission it was given, whether its own turn was seen starting, and its own end. */
     internal data class DispatchedTurn(
         val admission: String? = null,
         val started: Boolean = false,
         val terminal: ManualTerminal? = null,
-        val superseded: Boolean = false,
     )
 
     /** Follows one Watch send's own turn on [runtimeId]. Only mutated under streamMutex with event delivery. */
@@ -225,9 +220,6 @@ class ChatSession(
         val earlyStarts = ArrayDeque<String>()
         val earlyEnds = LinkedHashMap<String, ManualTerminal>()
         var earlyChars = 0L
-        /** Before the ACK: the newest start's admission (null with none, or after a reattach), or that it was its own. */
-        var newestStart: String? = null
-        var newestStartOwn = false
     }
 
     @kotlin.concurrent.Volatile private var dispatchedWatch: DispatchedWatch? = null
@@ -3619,17 +3611,11 @@ class ChatSession(
         watch.admission = admission
         val started = admission != null && admission in watch.earlyStarts
         val ended = admission?.let { watch.earlyEnds[it] }
-        // Started before the ACK, it is still the turn shown only if no other start or reattach came after its own.
-        val newestOwn = watch.newestStartOwn || admission != null && watch.newestStart == admission
         watch.earlyStarts.clear()
         watch.earlyEnds.clear()
         watch.earlyChars = 0
-        watch.newestStart = null
-        watch.newestStartOwn = false
         owner.dispatchedTurn.update {
-            val ownStarted = it.started || started
-            it.copy(admission = admission, started = ownStarted, terminal = it.terminal ?: ended,
-                superseded = ownStarted && !newestOwn)
+            it.copy(admission = admission, started = it.started || started, terminal = it.terminal ?: ended)
         }
     }
 
@@ -3653,16 +3639,9 @@ class ChatSession(
             admission != null && watch.admission != null && admission != watch.admission
         val own = !contradicted && (submission != null && submission == watch.submission || admission != null && admission == watch.admission)
         if (event.type == "message.start") {
-            if (!watch.acknowledged) {
-                watch.newestStart = admission
-                watch.newestStartOwn = own
-            }
             if (own) {
-                watch.owner.dispatchedTurn.update { it.copy(started = true, superseded = false) }
-            } else if (watch.acknowledged) {
-                // Its own end may have been missed: the turn shown from here on is not provably its own.
-                watch.owner.dispatchedTurn.update { if (it.started) it.copy(superseded = true) else it }
-            } else if (admission != null) {
+                watch.owner.dispatchedTurn.update { it.copy(started = true) }
+            } else if (!watch.acknowledged && admission != null) {
                 watch.earlyStarts.remove(admission)
                 watch.earlyStarts.addLast(admission)
                 while (watch.earlyStarts.size > LIVE_STARTS_KEPT) watch.earlyStarts.removeFirst()
@@ -4305,12 +4284,6 @@ class ChatSession(
         val epoch = replayEpoch(client, result)
         val (resumable, waiting, rebuildTo) = streamMutex.withLock {
             if (connectedClient() !== client) throw StaleResume()
-            // A resume names no admission for what runs: a Watch send's turn shown so far may since have been followed.
-            dispatchedWatch?.let { watch ->
-                watch.newestStart = null
-                watch.newestStartOwn = false
-                watch.owner.dispatchedTurn.update { if (it.started && it.terminal == null) it.copy(superseded = true) else it }
-            }
             if (!afterGap && (reconnected || attachedClient !== client)) resetReplayWork()
             if (attachedClient !== client) resumeReceiveOrder = 0
             executionGeneration = result.long("execution_generation")
