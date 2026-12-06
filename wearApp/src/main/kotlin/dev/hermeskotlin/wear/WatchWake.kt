@@ -579,6 +579,8 @@ class WatchWake(
                 },
                 standbyArmed = { app.wakeStandby.armed.value },
             )
+            // From the recorder opening until its request is sent or dropped, no later result is read over it.
+            app.link.hiddenCapture = { holder.owner.pending.value }
             return holder
         }
     }

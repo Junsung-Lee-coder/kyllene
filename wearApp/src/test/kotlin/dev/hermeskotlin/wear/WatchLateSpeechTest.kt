@@ -15,12 +15,14 @@ import dev.hermeskotlin.wearlink.WearJson
 import dev.hermeskotlin.wearlink.WearPaths
 import dev.hermeskotlin.wearlink.ReplyUpdate
 import dev.hermeskotlin.wearlink.WatchScope
+import dev.hermeskotlin.wearlink.WatchWakeSettings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -143,6 +145,74 @@ class WatchLateSpeechTest {
         link.onLateSpeech(bytes, "phone")
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(ShadowMediaPlayer.State.PREPARING, clips.single().state)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun aHiddenWakeRecordingHoldsOffLateReadinessAndTheAudibleStart() {
+        val link = replyReceiver()
+        val owner = WatchScope("https://gateway.example", "personal")
+        ReflectionHelpers.setField(link, "phoneNode", "phone")
+        ReflectionHelpers.setField(link, "profileChecked", true)
+        ReflectionHelpers.setField(link, "lateEpoch", "process:0:link")
+        ReflectionHelpers.setField(link, "lateOrigin", LateWatchOrigin("phone", "ask", owner, assertNotNull(player.lateRoute())))
+        link.onMessage(WearPaths.REPLY, WearJson.encode(ReplyUpdate("ask", ReplyPhase.Done, chatId = "adopted",
+            scope = owner, seq = 2)), "phone")
+        shadowOf(Looper.getMainLooper()).idle()
+        val readyRequest = WearJson.encode(LateWatchReady("ask", owner, "adopted", 2))
+        val bytes = LateWatchClip("ask", owner, "adopted", 7, 0, 1, "audio/wav").write(ByteArray(64))
+
+        // The hidden recorder on the adopted chat, told to the link as WatchWake tells the app's own.
+        val store = ReflectionHelpers.getField<WatchStore>(link, "store")
+        store.phoneScope = owner
+        store.setWake(WatchWakeSettings(enabled = true, phrases = "nova"))
+        store.setBackgroundWake(true)
+        var recording = CompletableDeferred<ByteArray?>()
+        val hidden = WatchBackgroundCommandOwner(
+            store = store,
+            synchronizeProfile = { true },
+            profileReset = { 0L },
+            liveVoice = { false },
+            callActive = { false },
+            startLiveCall = { false },
+            recordAudio = { recording.await() },
+            submitAsk = { _, _, _ -> },
+            canRecord = { true },
+            deviceLocked = { false },
+            standbyArmed = { true },
+        )
+        link.hiddenCapture = { hidden.pending.value }
+        fun wakePhraseHeard() {
+            recording = CompletableDeferred()
+            scope.launch { hidden.dispatch(scope, 2_000) }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(hidden.capturing.value, "fixture: the hidden recorder is open")
+        }
+        fun nothingSaid() {
+            recording.complete(null)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(hidden.pending.value, "fixture: the unsent request is dropped")
+        }
+
+        // While it records, a later result is neither said to be ready nor queued.
+        wakePhraseHeard()
+        link.onLateSpeech(bytes, "phone")
+        val asked = scope.async { link.onLateSpeechReady(readyRequest, "phone") }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(asked.isCompleted && !asked.getCompleted(), "a later result was said to be ready over the hidden recording")
+        assertTrue(clips.isEmpty(), "a later result was queued over the hidden recording")
+
+        // The request dropped unsent, later results are read again.
+        nothingSaid()
+        link.onLateSpeech(bytes, "phone")
+        shadowOf(Looper.getMainLooper()).idle()
+        val queued = clips.single()
+
+        // One queued but not sounding yet when the recorder opens doesn't start over it.
+        wakePhraseHeard()
+        ready(queued)
+        assertNotEquals(ShadowMediaPlayer.State.STARTED, queued.state, "a queued clip started over the hidden recording")
+        assertFalse((queued as RoutedLatePlayer).audible)
+        nothingSaid()
     }
 
     @Test fun aRetiredRecognitionCannotAdvanceTheNextInputOrdinal() {

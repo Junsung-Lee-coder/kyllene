@@ -273,6 +273,11 @@ class WatchLink(
     // The turn flow moves before chat adoption and immediate-audio reservation; it is not a Done acknowledgement.
     private val adoptedLateDone = MutableStateFlow<LateWatchReady?>(null)
     private var capture: Long? = null
+    /**
+     * The hidden wake recorder holds a request it hasn't sent yet ([WatchBackgroundCommandOwner.pending]), as
+     * [WatchWake] tells: as during a Talk capture, no later result is said to be ready or starts sounding over it.
+     */
+    internal var hiddenCapture: () -> Boolean = { false }
     private var inputOrder = 0L
 
     init {
@@ -986,7 +991,7 @@ class WatchLink(
         val origin = lateOrigin ?: return@withContext false
         fun eligible(): Boolean = lateOrigin === origin && phoneNode == sourceNode && origin.node == sourceNode &&
             origin.askId == ready.askId && origin.scope == ready.scope && profileChecked && lateEpoch != null &&
-            capture == null && _call.value?.active != true && store.speak.value
+            capture == null && !hiddenCapture() && _call.value?.active != true && store.speak.value
         if (!eligible() || ready.chatId.isBlank() || ready.doneSeq <= 0) return@withContext false
         val adopted = withTimeoutOrNull(LATE_READY_MS) {
             adoptedLateDone.first { done -> !eligible() || done != null && done.askId == ready.askId && done.doneSeq >= ready.doneSeq }
@@ -1001,7 +1006,7 @@ class WatchLink(
         scope.launch(main) {
             val origin = lateOrigin ?: return@launch
             fun current(): Boolean = lateOrigin === origin && profileChecked && lateEpoch != null &&
-                capture == null && _call.value?.active != true && store.speak.value &&
+                capture == null && !hiddenCapture() && _call.value?.active != true && store.speak.value &&
                 origin.matches(sourceNode, phoneNode, clip, store.chat.value, _turn.value)
             if (!current()) return@launch
             speech.lateClip("late:${clip.askId}:${clip.report}", clip.index, clip.count, clip.mimeType, audio, origin.route, scope, ::current) {
