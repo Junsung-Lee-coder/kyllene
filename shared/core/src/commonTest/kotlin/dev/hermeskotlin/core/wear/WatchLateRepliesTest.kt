@@ -583,6 +583,52 @@ class WatchLateRepliesTest {
         } finally { s.relay.close() }
     }
 
+    @Test fun aWatchThatRestartedItsOrdinalsIsStillToldOfAnAskItsFreshLinkNeverTook() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            // Before the watch reboots: an ask at a high ordinal is taken and answered on its first link.
+            askAndFinishImmediate(s, "before-reboot", byteArrayOf(1), inputOrder = 1_000_000)
+            // It reboots: that link retires, a fresh one is stamped, and the watch's ordinals start low again.
+            changeAuthority(s, pairing = true)
+            val fresh = s.latest.phoneEpoch(watchNode)
+            val ask = WatchAsk("after-reboot", scope = watchScope, audioType = "audio/wav", input = WatchInput(fresh, 7))
+            val (received, audio) = checkNotNull(RecordedAsk.read(RecordedAsk.write(ask, byteArrayOf(1))))
+            // The fresh link retires in turn before the recording's channel is read.
+            s.relay.expect()
+            changeAuthority(s, pairing = true)
+            s.relay.ask(watchNode, received, audio)
+            s.relay.busy.first { !it }
+            runCurrent()
+            val told = s.outbox.replies().filter { it.askId == "after-reboot" }
+            assertEquals(listOf(ReplyPhase.Failed), told.map { it.phase },
+                "what an earlier link took, at ordinals from before the reboot, says nothing of this link's ask")
+            assertEquals(null, told.single().chatId)
+            assertEquals(null, told.single().scope)
+            assertEquals(1, s.transcriptionCount.value, "only the ask from before the reboot was ever transcribed")
+            assertEquals(1, s.gateway.sent("prompt.submit").size)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun aFrameWhoseLinkIsNoLongerOnRecordGetsNoWord() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val first = s.latest.phoneEpoch(watchNode)
+            // The watch comes and goes until what was kept of its first link has been dropped.
+            repeat(17) {
+                s.relay.lateWatches(emptySet())
+                s.latest.phoneEpoch(watchNode)
+            }
+            s.relay.expect()
+            s.beginRecorded(epoch = first)
+            s.relay.busy.first { !it }
+            runCurrent()
+            assertTrue(s.outbox.replies().none { it.askId == "review" },
+                "nothing shows whether that link ever took this ask, so nothing may be said of it")
+            assertEquals(0, s.transcriptionCount.value)
+            assertEquals(0, s.gateway.sent("prompt.submit").size)
+        } finally { s.relay.close() }
+    }
+
     @Test fun aFreshAskWithTheNewLinkStampCanArmAfterReconnect() = runTest(timeout = 10.seconds) {
         val s = rig()
         try {
