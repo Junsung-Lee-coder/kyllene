@@ -103,7 +103,8 @@ class LatestVoiceRepliesTest {
     @kotlin.concurrent.Volatile private var enabled = true
     private val outcomes = MutableStateFlow<List<LatestVoiceReplies.Outcome>>(emptyList())
 
-    private suspend fun TestScope.rig(history: String? = null, held: Boolean = false): Rig {
+    /** [watchesMedia] off: the reader sees no one busy, so only the claim it shares with the wake phrase can hold it back. */
+    private suspend fun TestScope.rig(history: String? = null, held: Boolean = false, watchesMedia: Boolean = true): Rig {
         val gateway = Gateway().apply { this.history = history }
         val socket = Socket()
         val session = talkSession(gateway, socket)
@@ -122,7 +123,7 @@ class LatestVoiceRepliesTest {
                 account
             },
             // As the app wires it: the wake phrase's recognizer is a voice it waits for, and it says while it reads.
-            mediaBusy = VoiceMedia.busyForLateReading,
+            mediaBusy = if (watchesMedia) VoiceMedia.busyForLateReading else MutableStateFlow(false),
             onOutcome = { outcomes.value = outcomes.value + it },
             onReading = VoiceMedia::lateReading)
         val voice = VoiceController(
@@ -364,6 +365,23 @@ class LatestVoiceRepliesTest {
         // Read: the speaker is free again, which is what the wake phrase's cooldown counts from.
         withContext(Dispatchers.Default) { withTimeout(10_000) { VoiceMedia.busy.first { !it } } }
         assertFalse(VoiceMedia.busyNow())
+    }
+
+    @Test
+    fun aReadingThatCannotTakeTheMediaFromTheWakePhraseStartsNoPlayerAndFetchesNoClip() = runTest {
+        val r = rig(watchesMedia = false)
+        r.speakAndLeave()
+        // The wake phrase's recognizer has the media, and nothing this reader watches says so.
+        VoiceMedia.wakeHolds(true)
+        try {
+            r.wake("15 minutes have passed.")
+            assertEquals(listOf(LatestVoiceReplies.Outcome.Refused), outcome(1))
+            assertEquals(0, r.readerPlayer.played.value, "a later final was read over the wake phrase's recognizer")
+            assertEquals(listOf("Set."), r.gateway.speakBodies.value)
+            assertFalse(VoiceMedia.busy.value, "a reading that never began says it has the speaker")
+        } finally {
+            VoiceMedia.wakeHolds(false)
+        }
     }
 
     @Test

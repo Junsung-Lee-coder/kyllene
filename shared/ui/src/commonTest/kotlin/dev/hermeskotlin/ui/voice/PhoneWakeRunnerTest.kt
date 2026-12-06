@@ -213,6 +213,37 @@ class PhoneWakeRunnerTest {
     }
 
     @Test
+    fun aLateReadingThatTakesTheMediaAfterTheWindowsChecksKeepsTheRecognizerShut() = runTest {
+        val fake = Fake { _, _ -> awaitCancellation() }
+        val shown = MutableStateFlow(false)
+        var readingStarts = false
+        // This runner watches a flow of the test's own that never says busy: only the claim itself can stop it.
+        val runner = PhoneWakeRunner(
+            recognizer = fake,
+            settings = MutableStateFlow<AppSettings?>(AppSettings(phoneWake = true, wakePhrases = "헤르메스")),
+            visible = shown,
+            screenOn = MutableStateFlow(true),
+            busy = MutableStateFlow(false),
+            now = { testScheduler.currentTime },
+            allowed = { true },
+            // Asked once the busy checks have passed: the reading takes the media in exactly that gap.
+            chatInFront = { if (readingStarts) VoiceMedia.lateReading(true); true },
+            claim = { true },
+            wake = { true },
+        )
+        runner.start(backgroundScope)
+        wait(5_000)
+        try {
+            readingStarts = true
+            shown.value = true
+            wait(1_000)
+            assertEquals(0, fake.sessions, "the recognizer opened over a reading that had taken the media")
+        } finally {
+            VoiceMedia.lateReading(false)
+        }
+    }
+
+    @Test
     fun turnedOffOrClaimedByTheWatchFirstNothingStarts() = runTest {
         val off = rig()
         off.runner.start(backgroundScope)
