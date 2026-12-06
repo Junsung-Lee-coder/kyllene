@@ -164,6 +164,11 @@ class VoiceController(
     private val liveTranscripts: LiveTranscripts? = null,
     /** Reads later finals of the chat a voice request went to while it's the latest input ([LatestVoiceReplies]). */
     private val latestVoiceReplies: LatestVoiceReplies? = null,
+    private val ownsKeepAlive: Boolean = false,
+    private val beforeWakeCapture: (() -> Boolean)? = null,
+    private val beforeWakePrompt: (() -> Boolean)? = null,
+    private val beforeWakeLive: (() -> Boolean)? = null,
+    private val onWakeLiveStarted: () -> Unit = {},
     // Last, so callers can still pass it as a trailing lambda.
     private val liveCalls: LiveCalls? = null,
 ) {
@@ -436,7 +441,7 @@ class VoiceController(
             if (chatJob === job || chatJob == null) held = false
             // The call service is one for all: up while a chat is on, here or on another screen, and let go once none
             // is, by whichever ends last, whether or not it's still this screen's newest.
-            if (!VoiceChats.on) keepAlive?.release()
+            if (ownsKeepAlive || !VoiceChats.on) keepAlive?.release()
         }
         job.start()
     }
@@ -546,7 +551,7 @@ class VoiceController(
                 val mayOpenQuestion = openingExistingQuestion || !session.usesCanonicalControls()
                 openingExistingQuestion = false
                 val turn = async {
-                    val reply = ChatSession.ManualReply()
+                    val reply = ChatSession.ManualReply(beforeWakePrompt)
                     try {
                         converseOnce(session, gateway, profile, MANUAL_TALK, null, manualReply = reply, mayOpenQuestion = mayOpenQuestion)
                     } finally {
@@ -641,6 +646,7 @@ class VoiceController(
         VoiceMedia.wakeReleased()
         val status = audio.voiceLiveStatus(gateway, profile)
         if (status !is ApiResult.Success || !status.value.live) return false
+        if (beforeWakeLive?.invoke() == false) return false
         val call = calls.create() ?: return false
         // What's said in the call is the newer input: no earlier Talk request's later final is read after it.
         latestVoiceReplies?.otherInput()
@@ -658,6 +664,7 @@ class VoiceController(
             recording = recording,
             // Only those read for the same sign-in as this call's own recording.
             earlier = recording?.opening(earlier).orEmpty(),
+            onStarted = onWakeLiveStarted,
         )
         live = conversation
         var error: String? = null
@@ -1151,6 +1158,7 @@ class VoiceController(
                     if (!allowed()) return@unlessMuted null
                     // The wake phrase's recognizer lets go of the microphone first.
                     VoiceMedia.wakeReleased()
+                    if (beforeWakeCapture?.invoke() == false) return@unlessMuted null
                     recorder.record(
                         wakeOrTalk,
                         onLevel = { level ->
@@ -1167,7 +1175,7 @@ class VoiceController(
                 _chat.update { it.copy(error = e.message ?: getString(Res.string.voice_error_microphone)) }
                 return Heard.Broken
             }
-            if (!allowed()) return Heard.Broken
+            if (!allowed() || beforeWakeCapture?.invoke() == false) return Heard.Broken
             // Cut off by Mute: the sentence is dropped, and it listens afresh once unmuted.
             if (recording == null) continue
             if (!recording.heardSpeech) return talkSilence()

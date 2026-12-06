@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import androidx.core.content.ContextCompat
+import dev.hermeskotlin.android.notify.VoiceCallKeeper
 import dev.hermeskotlin.android.pebble.PebbleOutbox
 import dev.hermeskotlin.android.pebble.PebbleRequests
 import dev.hermeskotlin.android.pebble.PebbleRinger
@@ -11,7 +12,6 @@ import dev.hermeskotlin.android.pebble.RoutingOutbox
 import dev.hermeskotlin.android.wake.PhoneWakeController
 import dev.hermeskotlin.android.wake.PhoneWakeStandbyKeeper
 import dev.hermeskotlin.core.voice.DeviceLock
-import dev.hermeskotlin.core.voice.VoiceKeepAlive
 import dev.hermeskotlin.core.wear.WatchOutbox
 import dev.hermeskotlin.core.wear.WatchRelay
 import dev.hermeskotlin.ui.voice.BackgroundWakeVoiceKeepAlive
@@ -59,7 +59,14 @@ val wearModule = module {
     single { PhoneWakeStandbyKeeper(androidContext()) }
     single {
         val standby = get<PhoneWakeStandbyKeeper>()
-        BackgroundWakeVoiceKeepAlive(get<VoiceKeepAlive>()) { standby.armed.value }
+        val voiceKeeper = get<VoiceCallKeeper>().ScopedHold()
+        BackgroundWakeVoiceKeepAlive(
+            voiceKeepAlive = voiceKeeper,
+            standbyArmed = standby.armed,
+            voiceServiceAdmitted = { voiceKeeper.admitted },
+            retainLive = standby::retainCall,
+            releaseLive = standby::releaseCall,
+        )
     }
     single {
         val ctx = androidContext()
@@ -82,7 +89,7 @@ val wearModule = module {
                 ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
                     ctx.getSystemService(AudioManager::class.java)?.isMicrophoneMute != true
             },
-            standbyArmed = { standby.armed.value },
+            standbyArmed = standby.armed,
         )
     }
     // The phone's wake phrase, foreground and optional on-device background standby.

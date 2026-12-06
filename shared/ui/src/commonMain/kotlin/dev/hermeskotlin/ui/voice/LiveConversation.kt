@@ -72,6 +72,7 @@ internal class LiveConversation(
      * makes it, as before.
      */
     private val startsChat: Boolean = false,
+    private val onStarted: () -> Unit = {},
 ) {
 
     /** What's taken of the transcript couldn't be written yet; said once until it is. */
@@ -276,6 +277,7 @@ internal class LiveConversation(
                         break
                     }
                     LiveEvent.Started -> {
+                        onStarted()
                         onConnectionResult()
                         started.complete(Unit)
                     }

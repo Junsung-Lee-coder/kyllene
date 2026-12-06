@@ -189,7 +189,7 @@ class ChatSession(
     @kotlin.concurrent.Volatile
     private var attachSuccessSeq = 0L
     /** In-memory one-use speech owner; not part of the display state or transcript. */
-    class ManualReply {
+    class ManualReply(internal val beforeDispatch: (() -> Boolean)? = null) {
         enum class Settlement { Shared, Pending, Settled, Uncertain, Overflow }
         internal val progress = MutableStateFlow(Settlement.Shared)
         val settlement: StateFlow<Settlement> = progress.asStateFlow()
@@ -586,7 +586,12 @@ class ChatSession(
         // prompt.submit, so another send in between (while a large file goes up) would take them. Held
         // until this one is settled, so the next one sees whether a turn is running.
         val waited = !sendMutex.tryLock()
-        if (waited) sendMutex.lock()
+        if (waited) try {
+            sendMutex.lock()
+        } catch (e: CancellationException) {
+            _state.update { it.copy(messages = it.messages.filterNot { message -> message.key == key }) }
+            throw e
+        }
         // Sent while nothing ran, then held behind a prompt that started a turn: it runs after that turn,
         // as it would have alone, rather than going in as a correction to a turn it wasn't meant for.
         val queued = queue || (waited && _state.value.running)
@@ -643,6 +648,7 @@ class ChatSession(
                     dispatchedWatch = if (client.sessionAuthority) DispatchedWatch(manualReply, runtimeId, submissionId) else null
                 }
             }
+            if (manualReply?.beforeDispatch?.invoke() == false) throw CancellationException("Wake capture revoked before dispatch")
             beforeWatchSubmit?.invoke()
             submitted = true
             val result = client.request(
@@ -723,6 +729,10 @@ class ChatSession(
             }
             SendOutcome.Sent
         } catch (e: CancellationException) {
+            if (!submitted && manualReply?.beforeDispatch != null) {
+                ownTurnsPending = (ownTurnsPending - 1).coerceAtLeast(0)
+                _state.update { it.copy(messages = it.messages.filterNot { message -> message.key == key }) }
+            }
             throw e
         } catch (e: Exception) {
             if (manualReply == null) ownTurnsPending = (ownTurnsPending - 1).coerceAtLeast(0)
