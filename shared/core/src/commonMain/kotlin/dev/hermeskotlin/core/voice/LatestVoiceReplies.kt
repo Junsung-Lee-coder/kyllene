@@ -121,10 +121,12 @@ class LatestVoiceReplies(
     }
 
     private data class WatchClock(val link: String, val order: Long = 0, val askId: String? = null)
-    /** [taken]: the highest ordinal this process took an Ask at from each node it stamped, 0 for none; kept when a link retires. */
+    /** What is kept of one stamped link: the node it was stamped for and the highest ordinal an Ask was taken at on it, 0 for none. */
+    private data class LinkMark(val node: String, val taken: Long = 0)
+    /** [links]: each stamped link's mark, oldest first, kept when the link retires; only the newest [KEPT_LINKS]. */
     private data class Inputs(val latest: Long = 0, val phone: Long = 0, val dispatch: Long = 0,
                               val watches: Map<String, WatchClock> = emptyMap(),
-                              val taken: Map<String, Long> = emptyMap())
+                              val links: Map<String, LinkMark> = emptyMap())
 
     /** One accepted ordinary Ask, distinct from permission to follow its later results. */
     internal class WatchDispatch(val node: String, val link: String, val order: Long, val askId: String, val serial: Long,
@@ -143,9 +145,9 @@ class LatestVoiceReplies(
             if (held != null) return "$process:${was.phone}:${held.link}"
             val clock = WatchClock(Uuid.random().toString())
             val watches = (was.watches + (node to clock)).entries.toList().takeLast(16).associate { it.toPair() }
-            // Never dropped, unlike a clock: without it nothing shows what was taken on this node's retired links.
-            val taken = if (node in was.taken) was.taken else was.taken + (node to 0L)
-            if (inputs.compareAndSet(was, was.copy(watches = watches, taken = taken))) return "$process:${was.phone}:${clock.link}"
+            // Outlives the clock, so a frame stamped for this link can still be judged once it has retired.
+            val links = (was.links + (clock.link to LinkMark(node))).entries.toList().takeLast(KEPT_LINKS).associate { it.toPair() }
+            if (inputs.compareAndSet(was, was.copy(watches = watches, links = links))) return "$process:${was.phone}:${clock.link}"
         }
     }
 
@@ -219,9 +221,11 @@ class LatestVoiceReplies(
             if (input.order == clock.order && (!text || clock.askId != null)) return null
             val late = !text && input.phoneEpoch == "$process:${was.phone}:${clock.link}"
             val newInput = late || (text && input.order > clock.order)
+            // A mark already dropped is not made again: nothing is said of that link's frames from then on.
+            val mark = was.links[clock.link]
             val next = was.copy(latest = was.latest + if (newInput) 1 else 0, dispatch = was.dispatch + 1,
                 watches = was.watches + (node to clock.copy(order = input.order, askId = askId)),
-                taken = was.taken + (node to maxOf(was.taken[node] ?: 0L, input.order)))
+                links = if (mark == null) was.links else was.links + (clock.link to mark.copy(taken = maxOf(mark.taken, input.order))))
             if (!inputs.compareAndSet(was, next)) continue
             if (newInput) clearOlder(next.latest)
             return WatchDispatch(node, clock.link, input.order, askId, next.dispatch,
@@ -246,14 +250,20 @@ class LatestVoiceReplies(
         inputs.load().watches[node]?.takeIf { it.order >= order }?.askId
 
     /**
-     * Whether this process can show it never took the Ask [node] stamped [input]: it wrote that stamp itself, so no
-     * other process could take the frame, and every Ask it took from that node, on this link or one retired since, came
-     * before it. False for whatever it can't show: another process's stamp, a node it holds no record of, or an Ask
-     * at or below one it took, which may be that Ask's frame come again.
+     * Whether this process can show it never took the Ask [node] stamped [input], and that the Watch has asked nothing
+     * since: it wrote that stamp itself, so no other process could take the frame; an Ask is only ever taken on the
+     * link it is stamped for, and every Ask taken on that link, or on a link stamped for the node after it, came before
+     * this one. Links stamped earlier say nothing here: the Watch's ordinals start again when it restarts. False for
+     * whatever it can't show: another process's stamp, a link whose mark is gone or was another node's, or an Ask at
+     * or below one taken, which may be that Ask's frame come again or one the Watch has asked past.
      */
     internal fun neverTookWatchAsk(node: String, input: WatchInput): Boolean {
-        if ((input.dispatchEpoch ?: input.phoneEpoch).substringBefore(':') != process) return false
-        return inputs.load().taken[node]?.let { input.order > it } == true
+        val dispatch = input.dispatchEpoch ?: input.phoneEpoch
+        if (dispatch.substringBefore(':') != process) return false
+        val link = dispatch.substringAfterLast(':')
+        val since = inputs.load().links.entries.dropWhile { it.key != link }
+        val own = since.firstOrNull()?.value ?: return false
+        return own.node == node && since.none { it.value.node == node && it.value.taken >= input.order }
     }
 
     private fun unlisten(was: Armed) {
@@ -528,5 +538,6 @@ class LatestVoiceReplies(
         private const val WATCH_ACCOUNT_MS = 2_500L
         private const val PENDING_WATCH_FINALS = 16
         private const val WATCH_FINAL_CHARS = 64_000
+        private const val KEPT_LINKS = 16
     }
 }
