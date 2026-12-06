@@ -197,7 +197,28 @@ class ChatSession(
         val promptExecution: StateFlow<GatewayEvent.Execution?> = promptOwner.asStateFlow()
         // Under streamMutex: a legacy error can retire the start before the RPC answers.
         internal var pendingStartRetired = false
+        /**
+         * A Watch send's own turn, followed by its identity alone (its `submission_id`, then the `admission_id` its
+         * ACK named) for when the exact receipt can't follow it: never by text, list position or whether any turn runs.
+         */
+        internal val dispatchedTurn = MutableStateFlow(DispatchedTurn())
+        internal val dispatched: StateFlow<DispatchedTurn> = dispatchedTurn.asStateFlow()
     }
+
+    /** [ManualReply.dispatched]: the admission it was given, whether its own turn was seen starting, and its own end. */
+    internal data class DispatchedTurn(val admission: String? = null, val started: Boolean = false, val terminal: ManualTerminal? = null)
+
+    /** Follows one Watch send's own turn on [runtimeId]. Only mutated under streamMutex with event delivery. */
+    private class DispatchedWatch(val owner: ManualReply, val runtimeId: String, val submission: String?) {
+        var admission: String? = null
+        var acknowledged = false
+        /** Before the ACK names the admission: starts and ends of admissions seen, bounded (oldest dropped first). */
+        val earlyStarts = ArrayDeque<String>()
+        val earlyEnds = LinkedHashMap<String, ManualTerminal>()
+        var earlyChars = 0L
+    }
+
+    @kotlin.concurrent.Volatile private var dispatchedWatch: DispatchedWatch? = null
 
     /**
      * What happened later in this chat that the latest-voice reader ([laterTurns]) needs: a later
@@ -407,6 +428,7 @@ class ChatSession(
     suspend fun takeManualFinal(owner: ManualReply): String? = takeManualTerminal(owner)?.body
 
     internal suspend fun takeManualTerminal(owner: ManualReply): ManualTerminal? = streamMutex.withLock {
+        if (dispatchedWatch?.owner === owner) dispatchedWatch = null
         val capture = manualSpeech?.takeIf { it.owner === owner } ?: return@withLock null
         owner.promptOwner.value = null
         manualSpeech = null
@@ -611,6 +633,11 @@ class ChatSession(
                 if (client.sessionAuthority) manualReply.progress.value = if (manualSpeech != null) {
                     ManualReply.Settlement.Pending
                 } else ManualReply.Settlement.Uncertain
+                // Followed apart from the exact receipt, which a reconnect or an overflowed pre-ACK buffer can lose.
+                if (beforeWatchSubmit != null) {
+                    manualReply.dispatchedTurn.value = DispatchedTurn()
+                    dispatchedWatch = if (client.sessionAuthority) DispatchedWatch(manualReply, runtimeId, submissionId) else null
+                }
             }
             beforeWatchSubmit?.invoke()
             submitted = true
@@ -683,6 +710,7 @@ class ChatSession(
                 if (!manualReply.pendingStartRetired && status !in TURN_STARTING_STATUSES) {
                     ownTurnsPending = (ownTurnsPending - 1).coerceAtLeast(0)
                 }
+                acknowledgeDispatched(manualReply, result)
                 showReceipt(acknowledgeManual(manualReply, result))
                 // A correction folds into the running reply rather than owning a new one.
                 if (beforeWatchSubmit != null && status in CORRECTION_STATUSES) {
@@ -3357,6 +3385,7 @@ class ChatSession(
         val queuedSettlement = event.type == "message.complete" && event.isQueuedSettlement(_state.value.startedAdmissions)
         observeLaterTurns(event)
         observeManualTerminal(event, queuedSettlement)
+        observeDispatchedWatch(event, queuedSettlement)
         if (queuedSettlement) {
             publishManualSettlement()
             return
@@ -3568,6 +3597,69 @@ class ChatSession(
             publishManualPromptOwner(capture)
         }
         return capture.terminal != null
+    }
+
+    /** The ACK names the Watch send's admission; what it did before then is taken from the bounded early record. */
+    private fun acknowledgeDispatched(owner: ManualReply, result: JsonObject?) {
+        val watch = dispatchedWatch?.takeIf { it.owner === owner } ?: return
+        val admission = result.string("admission_id")?.takeIf { it.isNotBlank() && result.string("status") != "unknown" }
+        watch.acknowledged = true
+        watch.admission = admission
+        val started = admission != null && admission in watch.earlyStarts
+        val ended = admission?.let { watch.earlyEnds[it] }
+        watch.earlyStarts.clear()
+        watch.earlyEnds.clear()
+        watch.earlyChars = 0
+        owner.dispatchedTurn.update { it.copy(admission = admission, started = it.started || started, terminal = it.terminal ?: ended) }
+    }
+
+    /**
+     * The Watch send's own start and end, by its submission (a terminal's `persisted_turn`) or the admission its ACK
+     * named, on the runtime it went to. Another turn's start or end, a contradicting stamp, or one with no identity
+     * is never its own. Caller holds [streamMutex].
+     */
+    private fun observeDispatchedWatch(event: GatewayEvent, queuedSettlement: Boolean) {
+        val watch = dispatchedWatch ?: return
+        if (event.type != "message.start" && event.type != "message.complete") return
+        val runtime = event.sessionId ?: return
+        if (runtime != watch.runtimeId || _state.value.runtimeSessionId != runtime) return
+        val payload = event.payload as? JsonObject
+        val payloadAdmission = payload.string("admission_id")?.takeIf { it.isNotBlank() }
+        val stamped = (event.execution?.admissionId ?: event.admissionId)?.takeIf { it.isNotBlank() }
+        if (stamped != null && payloadAdmission != null && stamped != payloadAdmission) return
+        val admission = stamped ?: payloadAdmission
+        val submission = (payload?.get("persisted_turn") as? JsonObject).string("submission_id")?.takeIf { it.isNotBlank() }
+        val contradicted = submission != null && watch.submission != null && submission != watch.submission ||
+            admission != null && watch.admission != null && admission != watch.admission
+        val own = !contradicted && (submission != null && submission == watch.submission || admission != null && admission == watch.admission)
+        if (event.type == "message.start") {
+            if (own) {
+                watch.owner.dispatchedTurn.update { it.copy(started = true) }
+            } else if (!watch.acknowledged && admission != null) {
+                watch.earlyStarts.remove(admission)
+                watch.earlyStarts.addLast(admission)
+                while (watch.earlyStarts.size > LIVE_STARTS_KEPT) watch.earlyStarts.removeFirst()
+            }
+            return
+        }
+        val status = payload?.get("status")
+        val failed = payload.string("status") == "error"
+        val error = if (failed) payload.string("error") ?: payload.string("failure_reason") else null
+        val success = !queuedSettlement && (status == null || status is JsonNull || payload.string("status") == "complete")
+        val body = payload.string("text")?.takeIf { success && it.isNotBlank() && !TranscriptRows.isSilence(it) }
+        val terminal = ManualTerminal(body, failed, error, interrupted = payload.string("status") == "interrupted")
+        if (own) {
+            watch.owner.dispatchedTurn.update { if (it.terminal != null) it else it.copy(terminal = terminal) }
+        } else if (!watch.acknowledged && admission != null && admission !in watch.earlyEnds) {
+            watch.earlyEnds[admission] = terminal
+            watch.earlyChars += admission.length.toLong() + (body?.length ?: 0) + (error?.length ?: 0)
+            // Bounded as the exact receipt's buffer is, dropping the oldest: losing this send's own end only fails it closed.
+            while (watch.earlyEnds.size > MANUAL_PRE_ACK_TERMINALS || watch.earlyChars > MANUAL_PRE_ACK_CHARS) {
+                val oldest = watch.earlyEnds.keys.first()
+                val dropped = watch.earlyEnds.remove(oldest) ?: break
+                watch.earlyChars -= oldest.length.toLong() + (dropped.body?.length ?: 0) + (dropped.error?.length ?: 0)
+            }
+        }
     }
 
     private fun publishManualPromptOwner(capture: ManualSpeech) {

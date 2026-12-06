@@ -779,17 +779,6 @@ class WatchRelay(
             sent.complete(accepted)
             if (!accepted) return fail(session.state.value.error ?: "Couldn't send that.")
             session.state.value.storedSessionId?.let(::holdChat)
-            // This request's own prompt, for when the exact receipt can no longer say which turn is its own.
-            val ownAdmission = (session.state.value.messages.lastOrNull {
-                it is ChatMessage.User && !it.pending && it.text.trim() == text
-            } as? ChatMessage.User)?.admissionId
-            fun ownPrompt(state: ChatState): Boolean {
-                val user = state.messages.lastOrNull { it is ChatMessage.User } as? ChatMessage.User ?: return false
-                return !user.pending && user.text.trim() == text &&
-                    (ownAdmission == null || user.admissionId == null || user.admissionId == ownAdmission)
-            }
-            fun ownReply(state: ChatState): ChatMessage.Assistant? =
-                if (ownPrompt(state)) replyAfter(state)?.takeUnless { it.streaming } else null
 
             // The reply as it streams, a few times a second at most. Join before the final message owns the sequence.
             val streaming = scope.launch {
@@ -797,7 +786,7 @@ class WatchRelay(
                     val progressOwner = receipt.settlement.value
                     if (progressOwner == ChatSession.ManualReply.Settlement.Pending ||
                         progressOwner == ChatSession.ManualReply.Settlement.Shared ||
-                        uncertain(progressOwner) && ownPrompt(session.state.value)
+                        uncertain(progressOwner) && ownTurnShown(session.state.value, receipt.dispatched.value)
                     ) tell(last.copy(phase = progress.phase, chatId = progress.chatId, title = progress.title,
                         text = progress.text, activity = progress.activity, model = progress.model,
                         contextPercent = progress.contextPercent))
@@ -806,9 +795,9 @@ class WatchRelay(
             }
             val shared = receipt.settlement.value == ChatSession.ManualReply.Settlement.Shared
             // Accepted, but the exact receipt lost its correlation (a reconnect, a held catch-up, an unknown ACK, an
-            // overflowed pre-ACK buffer): the dispatched turn still ends as an ordinary reply, never as late speech.
+            // overflowed pre-ACK buffer): the dispatched turn still ends as an ordinary reply, never as late speech,
+            // and only with its own end, told by this send's identity.
             var dispatched = false
-            var dispatchedEnded = false
             val terminal = try {
                 if (shared) {
                     // Legacy/steering keeps the ordinary shared-turn behavior. A captured fast terminal needs no start wait.
@@ -825,8 +814,7 @@ class WatchRelay(
                         dispatched = true
                         admission?.retire()
                         retireLateSpeech(node, ask.id)
-                        dispatchedEnded = dispatchedTurnEnds(session, gateway) { ownReply(it) != null }
-                        null
+                        dispatchedTurnEnds(session, gateway, receipt)
                     } else session.takeManualTerminal(receipt)
                 }
             } finally {
@@ -835,8 +823,8 @@ class WatchRelay(
 
             val state = session.state.value
             state.storedSessionId?.let(::holdChat)
-            val reply = if (shared) replyAfter(state) else if (dispatched) ownReply(state) else null
-            if (dispatched && (!dispatchedEnded || reply == null || !auth.hasStoredSession(gateway) ||
+            val reply = if (shared) replyAfter(state) else null
+            if (dispatched && (terminal == null || !auth.hasStoredSession(gateway) ||
                     watchOwner != null && reader?.watchAccountOf(gateway) != watchOwner.second)) {
                 return fail("Couldn't confirm the reply.")
             }
@@ -870,20 +858,35 @@ class WatchRelay(
     private fun uncertain(settlement: ChatSession.ManualReply.Settlement) =
         settlement == ChatSession.ManualReply.Settlement.Uncertain || settlement == ChatSession.ManualReply.Settlement.Overflow
 
+    /** Whether the chat's turn as shown is the dispatched ask's own: seen starting by its admission, not ended, its prompt the newest. */
+    private fun ownTurnShown(state: ChatState, own: ChatSession.DispatchedTurn): Boolean {
+        val admission = own.admission ?: return false
+        if (!own.started || own.terminal != null) return false
+        return (state.messages.lastOrNull { it is ChatMessage.User } as? ChatMessage.User)?.admissionId == admission
+    }
+
+    private class Followed(val running: Boolean, val terminal: ChatSession.ManualTerminal?)
+
     /**
-     * Waits out an accepted turn whose exact receipt was lost, as the shared turn is waited out: its start (unless
-     * [answered] already, a terminal before the submit ACK), then its end. False when the chat, gateway or sign-in it
-     * was sent on is no longer the watch's: a closed session never says its turn ended.
+     * Waits out an accepted turn whose exact receipt was lost, for its own end only ([ChatSession.ManualReply.dispatched]):
+     * any turn running, its own or one it is queued behind, may still be followed by its own, so another turn's end
+     * never ends it. With nothing running, its own start or end has [TURN_START_MS] to come, else it can't be told
+     * apart and fails closed. Null then, and when the chat, gateway or sign-in it was sent on is no longer the watch's.
      */
-    private suspend fun dispatchedTurnEnds(session: ChatSession, gateway: GatewayUrl, answered: (ChatState) -> Boolean): Boolean {
-        val watched = combine(session.state, _session, connection.state, gateways.list) { state, current, link, list ->
-            state.takeUnless {
-                current !== session || list.current?.gatewayUrl != gateway || link is ConnectionState.SessionExpired ||
-                    link is ConnectionState.Connected && link.gateway != gateway
-            }
+    private suspend fun dispatchedTurnEnds(session: ChatSession, gateway: GatewayUrl, receipt: ChatSession.ManualReply): ChatSession.ManualTerminal? {
+        val watched = combine(session.state, receipt.dispatched, _session, connection.state, gateways.list) { state, own, current, link, list ->
+            if (current !== session || list.current?.gatewayUrl != gateway || link is ConnectionState.SessionExpired ||
+                link is ConnectionState.Connected && link.gateway != gateway) null
+            else Followed(state.running, own.terminal)
         }
-        withTimeoutOrNull(TURN_START_MS) { watched.first { it == null || it.running || answered(it) } }
-        return watched.first { it == null || !it.running } != null
+        while (true) {
+            val idle = watched.first { it == null || it.terminal != null || !it.running } ?: return null
+            idle.terminal?.let { return it }
+            val next = withTimeoutOrNull(TURN_START_MS) {
+                watched.first { it == null || it.terminal != null || it.running }
+            } ?: return null
+            next.terminal?.let { return it }
+        }
     }
 
     private suspend fun reachableWatch(node: String): Boolean =

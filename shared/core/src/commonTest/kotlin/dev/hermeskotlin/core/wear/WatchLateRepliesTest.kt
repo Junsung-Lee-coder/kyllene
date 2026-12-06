@@ -638,6 +638,187 @@ class WatchLateRepliesTest {
         } finally { s.relay.close() }
     }
 
+    private val staleReply = """{"id":7,"role":"assistant","content":"Stale."}"""
+
+    /** A queued admission settled as cancelled before it ran: its own id, no execution generation. */
+    private fun cancelledQueued(admission: String) =
+        """{"jsonrpc":"2.0","method":"event","params":{"type":"message.complete","session_id":"rt1","admission_id":"$admission",""" +
+            """"authority_epoch":1,"payload":{"admission_id":"$admission","outcome":"cancelled","status":"cancelled"}}}"""
+
+    /**
+     * The recorded ask is admitted ("own") while another turn ("other") runs, and more queued ends arrive before its
+     * ACK than the exact receipt keeps, so the receipt is Overflow: the relay follows it as an ordinary dispatched turn.
+     */
+    private suspend fun TestScope.queuedBehindAnotherTurn(s: Rig): ChatSession {
+        val prompt = CompletableDeferred<FakeGateway.Call>()
+        val normal = s.gateway.answer
+        s.gateway.answer = { call ->
+            if (call.method == "prompt.submit" && !prompt.isCompleted) {
+                prompt.complete(call)
+                null
+            } else normal(call)
+        }
+        s.beginRecorded()
+        val submit = prompt.await()
+        val chat = s.relay.session.filterNotNull().first()
+        s.gateway.socket.push(stamped("message.start", "other", 2, "{}"))
+        chat.state.first { it.running }
+        repeat(ChatSession.MANUAL_PRE_ACK_TERMINALS + 1) { s.gateway.socket.push(cancelledQueued("gone-$it")) }
+        runCurrent()
+        submit.socket.push(submit.reply("""{"admission_id":"own","status":"queued","authority_epoch":1}"""))
+        runCurrent()
+        assertEquals(null, s.latest.armedChat, "fixture: an uncertain receipt retires late speech at once")
+        assertTrue(chat.state.value.running, "fixture: the turn ahead still runs")
+        return chat
+    }
+
+    private fun Rig.assertStillAnswering(why: String) {
+        val replies = outbox.replies().filter { it.askId == "review" }
+        assertTrue(replies.none { it.phase == ReplyPhase.Done || it.phase == ReplyPhase.Failed }, why)
+        assertTrue(replies.none { it.text.contains("Other.") || it.text.contains("Stale.") }, "another turn's reply is never this ask's")
+        assertTrue(relay.busy.value, "the ask stays active: $why")
+        assertEquals(emptyList<String>(), speakBodies.value)
+        assertTrue(outbox.streams.value.isEmpty())
+    }
+
+    @Test fun anUncertainQueuedAskOutlivesTheTurnAheadAndEndsOnlyWithItsOwnFinal() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val chat = queuedBehindAnotherTurn(s)
+            s.gateway.socket.push(stamped("message.complete", "other", 2, """{"admission_id":"other","text":"Other.","status":"complete"}"""))
+            chat.state.first { !it.running }
+            advanceTimeBy(5_000)
+            runCurrent()
+            s.assertStillAnswering("the turn ahead's end is not this ask's")
+
+            s.gateway.socket.push(stamped("message.start", "own", 3, "{}"))
+            chat.state.first { it.running }
+            advanceTimeBy(16_000)
+            runCurrent()
+            s.assertStillAnswering("its own turn may run past the start wait")
+
+            s.gateway.socket.push(stamped("message.complete", "own", 3, """{"admission_id":"own","text":"Set.","status":"complete"}"""))
+            s.relay.busy.first { !it }
+            val replies = s.outbox.replies().filter { it.askId == "review" }
+            assertTrue(replies.none { it.phase == ReplyPhase.Failed })
+            assertTrue(replies.none { it.text.contains("Other.") }, "the turn ahead's reply is never this ask's")
+            val done = replies.single { it.phase == ReplyPhase.Done }
+            assertEquals("Set.", done.text)
+            assertEquals(ReplySpeech.Coming, done.speech)
+            val immediatePath = WearPaths.speechPath("review", 0, 1, "audio/mpeg")
+            assertEquals(listOf("Set."), s.speakBodies.value)
+            assertEquals(listOf(immediatePath), s.outbox.streams.value.map { it.path })
+            assertEquals(1, s.gateway.sent("prompt.submit").size)
+
+            deliverWake(s, chat, "15 minutes have passed.")
+            assertEquals(listOf("Set."), s.speakBodies.value, "an ordinary fallback never creates late speech")
+            assertEquals(listOf(immediatePath), s.outbox.streams.value.map { it.path })
+            assertFalse(s.outbox.readyRequest.isCompleted, "no Done adoption is offered for late audio")
+        } finally { s.relay.close() }
+    }
+
+    @Test fun anUncertainQueuedAskCancelledBeforeItRanEndsWithoutTheTurnAheadsReply() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val chat = queuedBehindAnotherTurn(s)
+            s.gateway.socket.push(stamped("message.complete", "other", 2, """{"admission_id":"other","text":"Other.","status":"complete"}"""))
+            chat.state.first { !it.running }
+            runCurrent()
+            s.assertStillAnswering("the turn ahead's end is not this ask's")
+
+            s.gateway.socket.push(cancelledQueued("own"))
+            s.relay.busy.first { !it }
+            val replies = s.outbox.replies().filter { it.askId == "review" }
+            assertTrue(replies.none { it.phase == ReplyPhase.Failed })
+            assertTrue(replies.none { it.text.contains("Other.") })
+            val done = replies.single { it.phase == ReplyPhase.Done }
+            assertEquals("", done.text)
+            assertEquals(ReplySpeech.Off, done.speech)
+            assertEquals(emptyList<String>(), s.speakBodies.value)
+            assertTrue(s.outbox.streams.value.isEmpty())
+        } finally { s.relay.close() }
+    }
+
+    @Test fun stoppingAnUncertainQueuedAskLeavesNothingForTheTurnsThatFollow() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            queuedBehindAnotherTurn(s)
+            s.relay.stop("review")
+            s.relay.busy.first { !it }
+            runCurrent()
+            s.gateway.socket.push(stamped("message.complete", "other", 2, """{"admission_id":"other","text":"Other.","status":"complete"}"""))
+            s.gateway.socket.push(stamped("message.start", "own", 3, "{}"))
+            s.gateway.socket.push(stamped("message.complete", "own", 3, """{"admission_id":"own","text":"Set.","status":"complete"}"""))
+            runCurrent()
+            advanceTimeBy(1_000)
+            runCurrent()
+            val replies = s.outbox.replies().filter { it.askId == "review" }
+            assertTrue(replies.none { it.phase == ReplyPhase.Done || it.phase == ReplyPhase.Failed }, "a stopped ask is told nothing more")
+            assertTrue(replies.none { it.text.contains("Other.") || it.text.contains("Set.") })
+            assertFalse(s.relay.busy.value)
+            assertEquals(emptyList<String>(), s.speakBodies.value)
+            assertTrue(s.outbox.streams.value.isEmpty())
+            assertEquals(1, s.gateway.sent("prompt.submit").size)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun aLostBubbleNeverReadsAnOlderIdenticalPromptsReplyAsTheAsk() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            s.beginRecorded()
+            waitForTurn(s)
+            // Reattached, the just-dispatched bubble is gone: the newest stored prompt has the same words, but it is an
+            // older one, with its own reply, and nothing correlates either with this send.
+            s.setHistory(rows(prompt6, staleReply))
+            s.gateway.socket.serverClose(1006)
+            s.relay.busy.first { !it }
+            val replies = s.outbox.replies().filter { it.askId == "review" }
+            assertTrue(replies.none { it.phase == ReplyPhase.Done })
+            assertEquals(1, replies.count { it.phase == ReplyPhase.Failed })
+            assertEquals("Couldn't confirm the reply.", replies.last().error)
+            assertTrue(replies.none { it.text.contains("Stale.") }, "an older identical prompt's reply is never this ask's")
+            assertEquals(emptyList<String>(), s.speakBodies.value)
+            assertTrue(s.outbox.streams.value.isEmpty())
+            assertEquals(1, s.gateway.sent("prompt.submit").size)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun aSameAccountReconnectOverAnOlderIdenticalPromptEndsWithTheAsksOwnFinal() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        val normal = s.gateway.answer
+        try {
+            s.beginRecorded()
+            val chat = waitForTurn(s)
+            s.gateway.answer = { call ->
+                if (call.method == "session.resume") """{"session_id":"rt1","running":true,"execution_generation":1}""" else normal(call)
+            }
+            s.setHistory(rows(prompt6, staleReply))
+            s.gateway.socket.serverClose(1006)
+            chat.state.first { it.runtimeSessionId == "rt1" && s.gateway.sockets.size == 2 && it.running }
+            runCurrent()
+            advanceTimeBy(1_000)
+            runCurrent()
+            s.assertStillAnswering("the older identical prompt's reply does not end this ask")
+
+            s.completeTurn()
+            s.relay.busy.first { !it }
+            val replies = s.outbox.replies().filter { it.askId == "review" }
+            assertTrue(replies.none { it.phase == ReplyPhase.Failed })
+            assertTrue(replies.none { it.text.contains("Stale.") })
+            val done = replies.single { it.phase == ReplyPhase.Done }
+            assertEquals("Set.", done.text)
+            assertEquals(ReplySpeech.Coming, done.speech)
+            val immediatePath = WearPaths.speechPath("review", 0, 1, "audio/mpeg")
+            assertEquals(listOf(immediatePath), s.outbox.streams.value.map { it.path })
+            assertEquals(1, s.gateway.sent("prompt.submit").size)
+
+            deliverWake(s, chat, "15 minutes have passed.")
+            assertEquals(listOf("Set."), s.speakBodies.value, "an uncertain receipt is never late speech permission")
+            assertEquals(listOf(immediatePath), s.outbox.streams.value.map { it.path })
+            assertFalse(s.outbox.readyRequest.isCompleted)
+        } finally { s.relay.close() }
+    }
+
     @Test fun immediateAndLateFinalsCanArriveDuringTheFreshAccountCheck() = runTest(timeout = 10.seconds) {
         finalsDuringFreshAccountCheck(keepAccount = true)
     }
