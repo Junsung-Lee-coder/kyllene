@@ -86,6 +86,16 @@ class SpeechOut internal constructor(
     private var localTtsGeneration = 0L
 
     /**
+     * The gateway's voice for the reply to [id] is still to come or sounds: its first clip is awaited
+     * ([reserveImmediate]), or a clip of it hasn't ended. Over once its last clip has ended, one never came
+     * ([CLIP_WITHIN_MS]) or it was stopped.
+     */
+    internal fun replyVoiceDue(id: String): Boolean = reservedImmediate == id || askId == id && (player != null || next < count)
+
+    /** A later result is being got ready, still muted, or sounds: until its last clip has ended or it was let go. */
+    internal val lateReading: Boolean get() = latePlaying && (player != null || next < count)
+
+    /**
      * The earbuds a reply was playing through are gone, mid-reply: the reply is silenced ([WatchLink.quiet]), never
      * moved on to the watch's own speaker. Unset, it only stops.
      */
