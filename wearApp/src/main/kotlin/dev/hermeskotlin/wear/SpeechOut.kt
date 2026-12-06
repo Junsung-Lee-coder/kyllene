@@ -374,7 +374,7 @@ class SpeechOut internal constructor(
                         sounded = true
                     }
                 } else {
-                    permission = late.scope.launch(Dispatchers.Main.immediate) {
+                    val starting = late.scope.launch(Dispatchers.Main.immediate) {
                         try {
                             if (player !== media) return@launch
                             val route = routes().firstOrNull { late.route.matches(it) }
@@ -407,6 +407,17 @@ class SpeechOut internal constructor(
                             speakingNow(true)
                         } catch (e: CancellationException) { throw e } catch (_: Exception) {
                             finished()
+                        }
+                    }
+                    permission = starting
+                    // However the start ends without the clip sounding (its request or its scope cancelled, even
+                    // before it began), the muted player isn't left behind: let go here, on the thread it was made on.
+                    starting.invokeOnCompletion {
+                        main.post {
+                            if (player === media && !sounded) {
+                                clearReply()
+                                pump()
+                            }
                         }
                     }
                 }
