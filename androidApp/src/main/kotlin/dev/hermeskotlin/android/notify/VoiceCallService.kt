@@ -31,6 +31,7 @@ class VoiceCallService : Service() {
             keeper.end()
             return START_NOT_STICKY
         }
+        val startGeneration = intent?.getLongExtra(EXTRA_GENERATION, 0L) ?: 0L
         val end = PendingIntent.getService(
             this, 0, Intent(this, VoiceCallService::class.java).setAction(ACTION_END), PendingIntent.FLAG_IMMUTABLE,
         )
@@ -46,12 +47,12 @@ class VoiceCallService : Service() {
         } catch (e: Exception) {
             // Android 14+ refuses a microphone service without the permission, or from the background.
             Log.w("VoiceCallService", "Couldn't keep the voice chat up", e)
-            keeper.lost()
-            stopSelf()
+            keeper.lost(startGeneration)
+            stopSelf(startId)
             return START_NOT_STICKY
         }
-        // The chat ended while it was starting: it was left to stop here.
-        if (!keeper.started(this)) stopSelf()
+        // The chat ended or moved on while starting; stop only when no newer hold is still pending.
+        if (!keeper.started(this, startGeneration) && !keeper.holding) stopSelf(startId)
         return START_NOT_STICKY
     }
 
@@ -62,8 +63,9 @@ class VoiceCallService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private companion object {
+    internal companion object {
         const val ACTION_END = "dev.hermeskotlin.voice.END"
+        const val EXTRA_GENERATION = "dev.hermeskotlin.voice.GENERATION"
     }
 }
 
@@ -75,6 +77,9 @@ class VoiceCallKeeper(private val context: Context) : VoiceKeepAlive {
 
     private var onEnd: (() -> Unit)? = null
     private var onLost: (() -> Unit)? = null
+    private var onAdmitted: (() -> Unit)? = null
+    private var generation = 0L
+    private var admittedGeneration = 0L
     private val _held = MutableStateFlow(false)
     /** A voice chat holds it. */
     private var wanted = false
@@ -88,7 +93,8 @@ class VoiceCallKeeper(private val context: Context) : VoiceKeepAlive {
     /** [holding], to follow. */
     val held: StateFlow<Boolean> = _held.asStateFlow()
     private var foreground: VoiceCallService? = null
-    private var startPending = false
+    /** The generation of the service start still on its way; 0 when none is. */
+    private var pendingStart = 0L
 
     /** A distinct view of the shared keeper; a retired wake can never release a replacement's hold. */
     inner class ScopedHold : VoiceKeepAlive {
@@ -108,23 +114,45 @@ class VoiceCallKeeper(private val context: Context) : VoiceKeepAlive {
         }
     }
 
-    override fun hold(onEnd: () -> Unit, onLost: () -> Unit): Boolean = try {
+    override fun hold(onEnd: () -> Unit, onLost: () -> Unit): Boolean =
+        holdInternal(onEnd = onEnd, onLost = onLost, onAdmitted = {}, ownStart = false)
+
+    override fun holdWithAdmission(
+        onEnd: () -> Unit,
+        onLost: () -> Unit,
+        onAdmitted: () -> Unit,
+    ): Boolean = holdInternal(onEnd = onEnd, onLost = onLost, onAdmitted = onAdmitted, ownStart = true)
+
+    /**
+     * [ownStart]: a hold that waits for admission queues its own tagged start, which alone admits it. Any other hold
+     * takes the service already in the foreground or the start already on its way, and queues one only without them.
+     */
+    private fun holdInternal(
+        onEnd: () -> Unit,
+        onLost: () -> Unit,
+        onAdmitted: () -> Unit,
+        ownStart: Boolean,
+    ): Boolean = try {
+        val next = ++generation
         this.onEnd = onEnd
         this.onLost = onLost
+        this.onAdmitted = onAdmitted
         wanted = true
-        if (foreground == null && !startPending) {
-            startPending = true
-            ContextCompat.startForegroundService(context, Intent(context, VoiceCallService::class.java))
+        if (ownStart || (foreground == null && pendingStart == 0L)) {
+            val intent = Intent(context, VoiceCallService::class.java).putExtra(VoiceCallService.EXTRA_GENERATION, next)
+            ContextCompat.startForegroundService(context, intent)
+            pendingStart = next
         }
         true
     } catch (e: Exception) {
         Log.w("VoiceCallService", "Couldn't keep the voice chat up", e)
-        startPending = false
+        generation++
         forget()
         false
     }
 
     override fun release() {
+        generation++
         forget()
         // One still starting stops itself once it fulfills the foreground contract.
         if (foreground != null) {
@@ -133,22 +161,43 @@ class VoiceCallKeeper(private val context: Context) : VoiceKeepAlive {
         }
     }
 
-    /** The service is in the foreground; false when the chat ended meanwhile, so it should stop. */
-    internal fun started(service: VoiceCallService): Boolean {
-        startPending = false
+    /**
+     * [service] is in the foreground for [startGeneration] (0 when started without a generation tag);
+     * false when the chat ended or was superseded meanwhile, so a stale start never admits a newer turn.
+     */
+    internal fun started(service: VoiceCallService, startGeneration: Long = 0L): Boolean {
+        val matches = wanted && (startGeneration == 0L || startGeneration == generation || startGeneration == pendingStart)
+        if (startGeneration != 0L && startGeneration == pendingStart) pendingStart = 0L
         foreground = service.takeIf { wanted }
-        return wanted
+        if (!matches) return false
+        if (admittedGeneration != generation) {
+            admittedGeneration = generation
+            val admitted = onAdmitted
+            onAdmitted = null
+            admitted?.invoke()
+        }
+        return true
     }
 
     internal fun stopped(service: VoiceCallService) {
-        if (foreground === service) lost()
+        admittedGeneration = 0L
+        // Destroyed while still held.
+        if (foreground === service) dropHold()
     }
 
-    /** The service couldn't go into the foreground after all or was destroyed while still held. */
-    internal fun lost() {
+    /** The service couldn't go into the foreground after all for [failedGeneration] (0 for current). */
+    internal fun lost(failedGeneration: Long = 0L) {
+        val awaited = failedGeneration != 0L && failedGeneration == pendingStart
+        if (awaited) pendingStart = 0L
+        if (failedGeneration != 0L && failedGeneration != generation && !awaited) return
+        dropHold()
+    }
+
+    /** The hold is gone: the service couldn't go into the foreground after all, or was destroyed while still held. */
+    private fun dropHold() {
         val lost = onLost
+        generation++
         foreground = null
-        startPending = false
         forget()
         lost?.invoke()
     }
@@ -163,5 +212,6 @@ class VoiceCallKeeper(private val context: Context) : VoiceKeepAlive {
         wanted = false
         onEnd = null
         onLost = null
+        onAdmitted = null
     }
 }
