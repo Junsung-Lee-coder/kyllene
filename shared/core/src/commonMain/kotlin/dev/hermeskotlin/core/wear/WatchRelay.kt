@@ -779,13 +779,25 @@ class WatchRelay(
             sent.complete(accepted)
             if (!accepted) return fail(session.state.value.error ?: "Couldn't send that.")
             session.state.value.storedSessionId?.let(::holdChat)
+            // This request's own prompt, for when the exact receipt can no longer say which turn is its own.
+            val ownAdmission = (session.state.value.messages.lastOrNull {
+                it is ChatMessage.User && !it.pending && it.text.trim() == text
+            } as? ChatMessage.User)?.admissionId
+            fun ownPrompt(state: ChatState): Boolean {
+                val user = state.messages.lastOrNull { it is ChatMessage.User } as? ChatMessage.User ?: return false
+                return !user.pending && user.text.trim() == text &&
+                    (ownAdmission == null || user.admissionId == null || user.admissionId == ownAdmission)
+            }
+            fun ownReply(state: ChatState): ChatMessage.Assistant? =
+                if (ownPrompt(state)) replyAfter(state)?.takeUnless { it.streaming } else null
 
             // The reply as it streams, a few times a second at most. Join before the final message owns the sequence.
             val streaming = scope.launch {
                 session.state.map(::progressOf).distinctUntilChanged().conflate().collect { progress ->
                     val progressOwner = receipt.settlement.value
                     if (progressOwner == ChatSession.ManualReply.Settlement.Pending ||
-                        progressOwner == ChatSession.ManualReply.Settlement.Shared
+                        progressOwner == ChatSession.ManualReply.Settlement.Shared ||
+                        uncertain(progressOwner) && ownPrompt(session.state.value)
                     ) tell(last.copy(phase = progress.phase, chatId = progress.chatId, title = progress.title,
                         text = progress.text, activity = progress.activity, model = progress.model,
                         contextPercent = progress.contextPercent))
@@ -793,6 +805,10 @@ class WatchRelay(
                 }
             }
             val shared = receipt.settlement.value == ChatSession.ManualReply.Settlement.Shared
+            // Accepted, but the exact receipt lost its correlation (a reconnect, a held catch-up, an unknown ACK, an
+            // overflowed pre-ACK buffer): the dispatched turn still ends as an ordinary reply, never as late speech.
+            var dispatched = false
+            var dispatchedEnded = false
             val terminal = try {
                 if (shared) {
                     // Legacy/steering keeps the ordinary shared-turn behavior. A captured fast terminal needs no start wait.
@@ -804,8 +820,14 @@ class WatchRelay(
                     }
                 } else {
                     // An owned terminal survives an already-finished running transition (including completion before ACK).
-                    receipt.settlement.first { it != ChatSession.ManualReply.Settlement.Pending }
-                    session.takeManualTerminal(receipt)
+                    val settled = receipt.settlement.first { it != ChatSession.ManualReply.Settlement.Pending }
+                    if (uncertain(settled)) {
+                        dispatched = true
+                        admission?.retire()
+                        retireLateSpeech(node, ask.id)
+                        dispatchedEnded = dispatchedTurnEnds(session, gateway) { ownReply(it) != null }
+                        null
+                    } else session.takeManualTerminal(receipt)
                 }
             } finally {
                 withContext(NonCancellable) { streaming.cancelAndJoin() }
@@ -813,7 +835,11 @@ class WatchRelay(
 
             val state = session.state.value
             state.storedSessionId?.let(::holdChat)
-            val reply = if (shared) replyAfter(state) else null
+            val reply = if (shared) replyAfter(state) else if (dispatched) ownReply(state) else null
+            if (dispatched && (!dispatchedEnded || reply == null || !auth.hasStoredSession(gateway) ||
+                    watchOwner != null && reader?.watchAccountOf(gateway) != watchOwner.second)) {
+                return fail("Couldn't confirm the reply.")
+            }
             val done = last.copy(chatId = state.storedSessionId ?: last.chatId, title = state.title, activity = null,
                 model = modelOf(state) ?: last.model, contextPercent = contextPercentOf(state) ?: last.contextPercent)
             if (terminal?.failed == true || terminal == null && reply?.outcome == TurnOutcome.Error) {
@@ -821,7 +847,7 @@ class WatchRelay(
                     error = terminal?.error ?: reply?.error ?: "The turn failed."))
                 return
             }
-            if (!shared && terminal == null) return fail("Couldn't confirm the reply.")
+            if (!shared && !dispatched && terminal == null) return fail("Couldn't confirm the reply.")
             val replyText = terminal?.body ?: reply?.text.orEmpty()
             // Only punctuation left ("?!", say) has no words to voice and makes no pieces: nothing to read, not "coming".
             val interrupted = terminal?.interrupted ?: (reply?.outcome == TurnOutcome.Interrupted)
@@ -834,11 +860,30 @@ class WatchRelay(
             // Wait for the Watch to apply the latest Done (including a local fallback when needed) before late audio.
             // Only the late reader waits on that acknowledgement, never the immediate turn.
             val ready = done.chatId?.takeIf { immediateSent }?.let { LateWatchReady(ask.id, askScope, it, last.seq) }
-            if (ready != null) admission?.immediateReady?.complete(ready)
+            if (ready != null && !dispatched) admission?.immediateReady?.complete(ready)
         } finally {
             sent.complete(false)
             withContext(NonCancellable) { session.takeManualTerminal(receipt) }
         }
+    }
+
+    private fun uncertain(settlement: ChatSession.ManualReply.Settlement) =
+        settlement == ChatSession.ManualReply.Settlement.Uncertain || settlement == ChatSession.ManualReply.Settlement.Overflow
+
+    /**
+     * Waits out an accepted turn whose exact receipt was lost, as the shared turn is waited out: its start (unless
+     * [answered] already, a terminal before the submit ACK), then its end. False when the chat, gateway or sign-in it
+     * was sent on is no longer the watch's: a closed session never says its turn ended.
+     */
+    private suspend fun dispatchedTurnEnds(session: ChatSession, gateway: GatewayUrl, answered: (ChatState) -> Boolean): Boolean {
+        val watched = combine(session.state, _session, connection.state, gateways.list) { state, current, link, list ->
+            state.takeUnless {
+                current !== session || list.current?.gatewayUrl != gateway || link is ConnectionState.SessionExpired ||
+                    link is ConnectionState.Connected && link.gateway != gateway
+            }
+        }
+        withTimeoutOrNull(TURN_START_MS) { watched.first { it == null || it.running || answered(it) } }
+        return watched.first { it == null || !it.running } != null
     }
 
     private suspend fun reachableWatch(node: String): Boolean =

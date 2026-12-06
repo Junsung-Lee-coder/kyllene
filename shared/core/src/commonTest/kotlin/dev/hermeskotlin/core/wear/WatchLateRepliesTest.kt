@@ -584,6 +584,60 @@ class WatchLateRepliesTest {
         } finally { s.relay.close() }
     }
 
+    @Test fun aSameAccountReconnectMidTurnStillEndsTheAcceptedAskAsAnOrdinaryReply() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        val normal = s.gateway.answer
+        try {
+            s.beginRecorded()
+            val chat = waitForTurn(s)
+            // The same account's gateway still runs the accepted turn; only the exact receipt is lost with the socket.
+            s.gateway.answer = { call ->
+                if (call.method == "session.resume") """{"session_id":"rt1","running":true,"execution_generation":1}""" else normal(call)
+            }
+            s.setHistory(rows(prompt6))
+            s.gateway.socket.serverClose(1006)
+            chat.state.first { it.runtimeSessionId == "rt1" && s.gateway.sockets.size == 2 && it.running }
+            runCurrent()
+            assertTrue(s.outbox.replies().none { it.askId == "review" && it.phase == ReplyPhase.Failed },
+                "a lost receipt must not fail a turn that is still running")
+            assertTrue(s.relay.busy.value, "the ask stays active while its accepted turn runs")
+
+            s.setHistory(rows(prompt6, ack7))
+            s.completeTurn()
+            s.relay.busy.first { !it }
+            val done = s.outbox.replies().last { it.askId == "review" && it.phase == ReplyPhase.Done }
+            assertEquals("Set.", done.text)
+            assertEquals("stored-1", done.chatId)
+            assertEquals(ReplySpeech.Coming, done.speech)
+            val immediatePath = WearPaths.speechPath("review", 0, 1, "audio/mpeg")
+            assertEquals(listOf(immediatePath), s.outbox.streams.value.map { it.path })
+
+            deliverWake(s, chat, "15 minutes have passed.")
+            assertEquals(listOf("Set."), s.speakBodies.value, "an uncertain receipt is never late speech permission")
+            assertEquals(listOf(immediatePath), s.outbox.streams.value.map { it.path })
+            assertFalse(s.outbox.readyRequest.isCompleted, "no Done adoption is offered for late audio")
+        } finally { s.relay.close() }
+    }
+
+    @Test fun aLostReceiptNeverReadsAnotherPromptsReplyAsTheAsk() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            s.beginRecorded()
+            waitForTurn(s)
+            // Reattached, the turn is over and the chat's newest prompt and reply are someone else's.
+            s.setHistory(rows(prompt6, """{"id":8,"role":"user","content":"Something else"}""",
+                """{"id":9,"role":"assistant","content":"Other."}"""))
+            s.gateway.socket.serverClose(1006)
+            s.relay.busy.first { !it }
+            val replies = s.outbox.replies().filter { it.askId == "review" }
+            assertTrue(replies.none { it.phase == ReplyPhase.Done })
+            assertEquals("Couldn't confirm the reply.", replies.last().error)
+            assertTrue(replies.none { it.text.contains("Other.") }, "another prompt's reply is never this ask's")
+            assertEquals(emptyList<String>(), s.speakBodies.value)
+            assertTrue(s.outbox.streams.value.isEmpty())
+        } finally { s.relay.close() }
+    }
+
     @Test fun immediateAndLateFinalsCanArriveDuringTheFreshAccountCheck() = runTest(timeout = 10.seconds) {
         finalsDuringFreshAccountCheck(keepAccount = true)
     }
