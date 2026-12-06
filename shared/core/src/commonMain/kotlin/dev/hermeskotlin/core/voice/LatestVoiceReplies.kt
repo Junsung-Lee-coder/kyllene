@@ -72,6 +72,12 @@ class LatestVoiceReplies(
     private val onOutcome: (Outcome) -> Unit = {},
     private val mediaBusy: StateFlow<Boolean> = MutableStateFlow(false),
     private val watchAccount: suspend (GatewayUrl) -> String? = account,
+    /**
+     * Told while a later final is read aloud on the phone, from before its first clip is fetched until its last has
+     * ended: the reading has the speaker as any voice has, so what listens for a wake phrase stays shut meanwhile.
+     * [mediaBusy] must not count this reading itself.
+     */
+    private val onReading: (Boolean) -> Unit = {},
 ) {
     /** How a later final, or the armed slot, ended. */
     enum class Outcome { Off, Silenced, NoWords, Busy, Phone, Watch, Refused }
@@ -461,6 +467,13 @@ class LatestVoiceReplies(
     /** Plays clips from [next] until it has none, or one may no longer start; how many it played. */
     private suspend fun play(entry: Armed, next: suspend (index: Int) -> SpokenAudio?): Int {
         if (mediaBusy.value) return 0
+        // Said before anything is fetched, and [mediaBusy] is looked at again where each clip would sound: of this
+        // reading and whoever takes the media at the same moment, at least one sees the other and gives way.
+        onReading(true)
+        return try { playClips(entry, next) } finally { onReading(false) }
+    }
+
+    private suspend fun playClips(entry: Armed, next: suspend (index: Int) -> SpokenAudio?): Int {
         var played = 0
         coroutineScope {
             val lost = AtomicBoolean(false)

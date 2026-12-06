@@ -15,22 +15,51 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** Voice phases that leave the microphone and the speaker free: no chat, or Talk waiting at Ready. */
 internal val IDLE_PHASES = setOf(VoicePhase.Off, VoicePhase.Ready)
 
-/** Whether any voice on the phone has the microphone or the speaker: chats, dictation and Read aloud alike. */
+/**
+ * Whether any voice on the phone has the microphone or the speaker: chats, dictation, Read aloud and a later final being
+ * read alike.
+ */
 object VoiceMedia {
     private val owners = MutableStateFlow<Set<Any>>(emptySet())
     private val _busy = MutableStateFlow(false)
     private val probes = MutableStateFlow<Map<Any, () -> Boolean>>(emptyMap())
+    /** The one reading of later finals aloud ([lateReading]), among [owners]. */
+    private val lateReader = Any()
+    private val _busyForLateReading = MutableStateFlow(false)
 
     /** True while one does: the wake phrase doesn't listen then. Told as each changes: for watching, not for a check. */
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
 
     /** Whether one does right now, asked of each: for the check just before the wake phrase starts anything. */
-    fun busyNow(): Boolean = probes.value.values.any { it() }
+    fun busyNow(): Boolean = probes.value.values.any { it() } || lateReader in owners.value
 
     internal fun report(owner: Any, busy: Boolean) {
         owners.update { if (busy) it + owner else it - owner }
-        _busy.value = owners.value.isNotEmpty()
+        refresh()
     }
+
+    /** Told again until it's how things stand: a late reading says so from another thread than the screens do. */
+    private fun refresh() {
+        while (true) {
+            val voices = owners.value
+            val wake = wakeListening.value
+            _busy.value = voices.isNotEmpty()
+            _busyForLateReading.value = wake || voices.any { it !== lateReader }
+            if (owners.value == voices && wakeListening.value == wake) return
+        }
+    }
+
+    /**
+     * What a reading of a later final waits for, and stops for: another voice with the microphone or the speaker, or
+     * the wake phrase's recognizer with the microphone ([wakeHolds]). Never the reading itself.
+     */
+    val busyForLateReading: StateFlow<Boolean> = _busyForLateReading.asStateFlow()
+
+    /**
+     * A later final is being read aloud ([on]) or no longer. It has the speaker as any voice has ([busy], [busyNow]),
+     * so the wake phrase neither listens over it nor right after it, and starts nothing over it.
+     */
+    fun lateReading(on: Boolean) = report(lateReader, on)
 
     internal fun probe(owner: Any, busy: (() -> Boolean)?) {
         probes.update { if (busy == null) it - owner else it + (owner to busy) }
@@ -41,6 +70,7 @@ object VoiceMedia {
     /** The wake phrase's recognizer holds the microphone now (from before it listens until it has let go). */
     fun wakeHolds(on: Boolean) {
         wakeListening.value = on
+        refresh()
     }
 
     /**

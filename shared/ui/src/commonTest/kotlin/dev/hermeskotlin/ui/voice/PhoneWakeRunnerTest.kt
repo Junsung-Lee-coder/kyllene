@@ -171,6 +171,48 @@ class PhoneWakeRunnerTest {
     }
 
     @Test
+    fun aLateReadingKeepsTheWindowShutAndEndsAnOpenOneAsAnyVoiceDoes() = runTest {
+        val fake = Fake { _, _ -> awaitCancellation() }
+        val shown = MutableStateFlow(false)
+        // Wired to the phone's voices as the app wires it (PhoneWakeController), not to a flow of the test's own.
+        val runner = PhoneWakeRunner(
+            recognizer = fake,
+            settings = MutableStateFlow<AppSettings?>(AppSettings(phoneWake = true, wakePhrases = "헤르메스")),
+            visible = shown,
+            screenOn = MutableStateFlow(true),
+            busy = VoiceMedia.busy,
+            now = { testScheduler.currentTime },
+            allowed = { true },
+            chatInFront = { true },
+            claim = { true },
+            wake = { true },
+            busyNow = VoiceMedia::busyNow,
+        )
+        assertFalse(VoiceMedia.busy.value, "another voice holds the media in this test process")
+        runner.start(backgroundScope)
+        wait(5_000)
+        try {
+            // A later final is being read aloud: a chat coming on screen opens no window over it.
+            VoiceMedia.lateReading(true)
+            shown.value = true
+            wait(1_000)
+            assertEquals(0, fake.sessions, "the wake phrase listened over a late reading")
+            // The reading over and its cooldown past, a chat shown again listens; a reading starting then ends it at once.
+            shown.value = false
+            VoiceMedia.lateReading(false)
+            wait(5_000)
+            shown.value = true
+            wait(1_000)
+            assertEquals(1, fake.open)
+            VoiceMedia.lateReading(true)
+            runCurrent()
+            assertEquals(0, fake.open, "the recognizer kept the microphone once a late reading began")
+        } finally {
+            VoiceMedia.lateReading(false)
+        }
+    }
+
+    @Test
     fun turnedOffOrClaimedByTheWatchFirstNothingStarts() = runTest {
         val off = rig()
         off.runner.start(backgroundScope)
