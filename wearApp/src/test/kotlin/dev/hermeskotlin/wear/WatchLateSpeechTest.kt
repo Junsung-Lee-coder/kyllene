@@ -77,9 +77,10 @@ class WatchLateSpeechTest {
         shadowOf(Looper.getMainLooper()).idle()
     }
 
-    private fun offer(index: Int = 0, count: Int = 1, report: Int = 7, permit: suspend () -> Boolean = { true }) {
+    private fun offer(index: Int = 0, count: Int = 1, report: Int = 7, owner: CoroutineScope = scope,
+                      permit: suspend () -> Boolean = { true }) {
         val route = assertNotNull(player.lateRoute())
-        player.lateClip("late:ask:$report", index, count, "audio/wav", ByteArray(64), route, scope, { current }, permit)
+        player.lateClip("late:ask:$report", index, count, "audio/wav", ByteArray(64), route, owner, { current }, permit)
     }
 
     /** The platform says where the muted player goes; until then it stays in its route check. */
@@ -650,6 +651,56 @@ class WatchLateSpeechTest {
         assertNotEquals(ShadowMediaPlayer.State.STARTED, clip.state, "the player was kept although its rewind never ended")
         assertFalse(clip.audible)
         assertFalse(player.speaking.value)
+    }
+
+    @Test fun aStartWhoseRequestIsCancelledLetsTheMutedPlayerGoAndTheNextClipIsStillRead() {
+        val answer = CompletableDeferred<Boolean>()
+        offer { answer.await() }
+        val clip = clips.single() as RoutedLatePlayer
+        ready(clip)
+        assertEquals(ShadowMediaPlayer.State.STARTED, clip.state, "fixture: muted on its route, waiting for the phone")
+        answer.cancel() // The request itself is cancelled; nobody stopped the voice.
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNotEquals(ShadowMediaPlayer.State.STARTED, clip.state, "the muted player was left running after its request was cancelled")
+        assertFalse(clip.audible)
+        assertFalse(player.lateReading, "a start that was cancelled still counts as a later result being got ready")
+        assertTrue(context.cacheDir.listFiles().orEmpty().none { it.name.startsWith("reply-") }, "its file was left behind")
+        offer(report = 8)
+        assertEquals(2, clips.size)
+        val next = clips.last() as RoutedLatePlayer
+        ready(next)
+        assertTrue(next.audible, "the next clip could no longer be read")
+        assertFalse(clip.audible)
+    }
+
+    @Test fun aStartWhoseOwnerIsCancelledLetsTheMutedPlayerGoAlsoWhenItNeverBegan() {
+        val owner = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val answer = CompletableDeferred<Boolean>()
+        offer(owner = owner) { answer.await() }
+        val clip = clips.single() as RoutedLatePlayer
+        ready(clip)
+        assertEquals(ShadowMediaPlayer.State.STARTED, clip.state, "fixture: muted on its route, waiting for the phone")
+        owner.cancel()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNotEquals(ShadowMediaPlayer.State.STARTED, clip.state, "the muted player was left running after its owner was cancelled")
+        assertFalse(player.lateReading, "a start that was cancelled still counts as a later result being got ready")
+        answer.complete(true) // Too late for a start that is over.
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(clip.audible)
+
+        // A clip whose owner is gone before its player is ready never begins its start, and is let go as well.
+        offer(report = 8, owner = owner)
+        assertEquals(2, clips.size)
+        val unbegun = clips.last() as RoutedLatePlayer
+        ready(unbegun)
+        assertFalse(player.lateReading, "a start that never began left its player behind")
+        assertFalse(unbegun.audible)
+
+        offer(report = 9)
+        assertEquals(3, clips.size)
+        val next = clips.last() as RoutedLatePlayer
+        ready(next)
+        assertTrue(next.audible, "the next clip could no longer be read")
     }
 
     @Test fun aLateClipFromAnotherPhoneAskChatOrOwnerIsNotQueuedNorOneWhoseOriginWasReplacedStarted() {
