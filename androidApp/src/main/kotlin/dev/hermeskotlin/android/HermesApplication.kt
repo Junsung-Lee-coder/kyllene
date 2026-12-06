@@ -9,6 +9,7 @@ import dev.hermeskotlin.android.notify.BotNotifier
 import dev.hermeskotlin.android.notify.ChatNotifications
 import dev.hermeskotlin.android.notify.ChatNotifier
 import dev.hermeskotlin.android.notify.RoomNotifier
+import dev.hermeskotlin.android.notify.TalkMediaSession
 import dev.hermeskotlin.android.notify.VoiceCallKeeper
 import dev.hermeskotlin.android.notify.WatchNotifier
 import dev.hermeskotlin.android.phone.PhoneConfirmations
@@ -76,6 +77,7 @@ class HermesApplication : Application() {
         // The phone's wake phrase; it listens only once turned on, in one short window as a chat comes on screen.
         koin.get<PhoneWakeController>().start()
         koin.get<ChatNotifier>().start()
+        koin.get<TalkMediaSession>().start()
         koin.get<BotNotifier>().start()
         koin.get<RoomNotifier>().start()
         koin.get<WatchNotifier>().start()
