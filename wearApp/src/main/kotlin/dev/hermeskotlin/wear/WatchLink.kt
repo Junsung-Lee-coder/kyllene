@@ -276,6 +276,7 @@ class WatchLink(
     /**
      * The hidden wake recorder holds a request it hasn't sent yet ([WatchBackgroundCommandOwner.pending]), as
      * [WatchWake] tells: as during a Talk capture, no later result is said to be ready or starts sounding over it.
+     * Nor does a reply's own voice that only comes then, given up on long enough for hidden wake to have opened.
      */
     internal var hiddenCapture: () -> Boolean = { false }
     private var inputOrder = 0L
@@ -1030,7 +1031,14 @@ class WatchLink(
         val now = _turn.value ?: return
         if (clip.askId != now.askId || clip.askId == silenced || !store.speak.value) return
         scope.launch(main) {
-            if ((sourceNode == null || sourceNode == phoneNode) && _turn.value?.askId == clip.askId && clip.askId != silenced) speech.clip(clip.askId, clip.index, clip.count, clip.mimeType, bytes)
+            if ((sourceNode == null || sourceNode == phoneNode) && _turn.value?.askId == clip.askId && clip.askId != silenced) {
+                // Hidden wake stays shut while this voice is awaited or sounds, so a clip that finds the hidden recorder
+                // holding a request comes after it was given up on. It is dropped, not read over the recording nor
+                // kept for after it, and what is left of that voice with it, as when the voice is stopped here.
+                if (hiddenCapture()) {
+                    silenced = clip.askId
+                } else speech.clip(clip.askId, clip.index, clip.count, clip.mimeType, bytes)
+            }
         }
     }
 
@@ -1057,7 +1065,8 @@ class WatchLink(
             when (update.speech) {
                 ReplySpeech.Coming -> if (allowSpeech) speech.reserveImmediate(update.askId)
                 ReplySpeech.Off -> speech.noImmediate(update.askId)
-                ReplySpeech.Unavailable -> if (allowSpeech && update.text.isNotBlank()) {
+                // The watch's own voice instead, said late, is the same voice: not over a hidden recording either.
+                ReplySpeech.Unavailable -> if (allowSpeech && !hiddenCapture() && update.text.isNotBlank()) {
                     speech.say(update.askId, spokenText(update.text))
                 } else speech.noImmediate(update.askId)
             }
