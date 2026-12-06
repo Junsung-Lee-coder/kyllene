@@ -10,6 +10,7 @@ import dev.hermeskotlin.core.settings.SettingsStore
 import dev.hermeskotlin.core.settings.VoicePause
 import dev.hermeskotlin.core.voice.AudioApi
 import dev.hermeskotlin.core.voice.DeviceLock
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import dev.hermeskotlin.core.voice.LiveCalls
 import dev.hermeskotlin.core.voice.SpeechPlayer
 import dev.hermeskotlin.core.voice.SpeechStreams
@@ -110,6 +111,8 @@ class PhoneBackgroundVoiceOwner(
     private val standbyArmed: StateFlow<Boolean> = MutableStateFlow(false),
     private val canPlaySpeech: () -> Boolean = { hasSpeechPlayback },
     private val dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    /** The app's late reader: what the wake phrase sends or calls here is the latest input, so nothing earlier is read after it. */
+    latestVoiceReplies: LatestVoiceReplies? = null,
 ) {
     private val voiceScope = CoroutineScope(appScope.coroutineContext + SupervisorJob(appScope.coroutineContext[Job]) + dispatcher)
 
@@ -129,6 +132,8 @@ class PhoneBackgroundVoiceOwner(
         speechStreams = speechStreams,
         deviceLock = deviceLock,
         liveCalls = liveCalls,
+        latestVoiceReplies = latestVoiceReplies,
+        readsLaterFinals = false,
         ownsKeepAlive = true,
         beforeWakeCapture = { captureAllowed?.invoke() == true },
         beforeWakePrompt = {

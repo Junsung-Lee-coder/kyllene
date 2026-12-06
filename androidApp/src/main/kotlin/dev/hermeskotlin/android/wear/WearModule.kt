@@ -90,6 +90,7 @@ val wearModule = module {
                     ctx.getSystemService(AudioManager::class.java)?.isMicrophoneMute != true
             },
             standbyArmed = standby.armed,
+            latestVoiceReplies = get(),
         )
     }
     // The phone's wake phrase, foreground and optional on-device background standby.

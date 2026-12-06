@@ -164,6 +164,11 @@ class VoiceController(
     private val liveTranscripts: LiveTranscripts? = null,
     /** Reads later finals of the chat a voice request went to while it's the latest input ([LatestVoiceReplies]). */
     private val latestVoiceReplies: LatestVoiceReplies? = null,
+    /**
+     * False for a voice that starts with Kyllene out of sight (a headset press, the wake phrase): what it sends is the
+     * latest input, so nothing earlier is read after it, and its own later finals aren't read either.
+     */
+    private val readsLaterFinals: Boolean = true,
     private val ownsKeepAlive: Boolean = false,
     private val beforeWakeCapture: (() -> Boolean)? = null,
     private val beforeWakePrompt: (() -> Boolean)? = null,
@@ -224,11 +229,12 @@ class VoiceController(
 
     /**
      * A voice request is being sent in [session]: it's the latest input. A Talk request's chat has its later finals
-     * read; another voice chat's request (a chained chat or call) only counts as the newer input, arming nothing.
+     * read; another voice chat's request (a chained chat or call), or one from a voice that started out of sight
+     * ([readsLaterFinals]), only counts as the newer input, arming nothing.
      */
     private suspend fun voiceRequest(session: ChatSession, gateway: GatewayUrl, profile: String?) {
         val reader = latestVoiceReplies ?: return
-        if (!_chat.value.manual) {
+        if (!_chat.value.manual || !readsLaterFinals) {
             voiceTicket = null
             reader.otherInput()
             return

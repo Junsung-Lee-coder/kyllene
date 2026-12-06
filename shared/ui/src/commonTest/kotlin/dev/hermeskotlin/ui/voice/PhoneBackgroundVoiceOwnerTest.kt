@@ -17,6 +17,7 @@ import dev.hermeskotlin.core.settings.SettingsStore
 import dev.hermeskotlin.core.storage.InMemoryKeyValueStore
 import dev.hermeskotlin.core.voice.AudioApi
 import dev.hermeskotlin.core.voice.DeviceLock
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import dev.hermeskotlin.core.voice.LiveCall
 import dev.hermeskotlin.core.voice.LiveCalls
 import dev.hermeskotlin.core.voice.Recording
@@ -162,6 +163,7 @@ class PhoneBackgroundVoiceOwnerTest {
         standbyArmed: MutableStateFlow<Boolean> = MutableStateFlow(true),
         admissionPending: Boolean = false,
         liveCall: FakeLiveCall? = null,
+        latestVoiceReplies: LatestVoiceReplies? = null,
     ): Fixture {
         val gateway = GatewayUrl.parse("https://hermes.example")
         val cookies = PersistentCookiesStorage(InMemoryKeyValueStore())
@@ -213,6 +215,7 @@ class PhoneBackgroundVoiceOwnerTest {
             standbyArmed = standbyArmed,
             canPlaySpeech = { true },
             dispatcher = dispatcher,
+            latestVoiceReplies = latestVoiceReplies,
         )
         runCurrent()
         return Fixture(host, gateways, tokens, settings, recorder, userVoiceKeepAlive, bridgeKeepAlive, owner, gateway)
@@ -341,6 +344,35 @@ class PhoneBackgroundVoiceOwnerTest {
         started.owner.voice.stopChat()
         runCurrent()
         assertTrue(startedCall.closed)
+    }
+
+    @Test
+    fun aWakeStartedLiveCallRetiresAnEarlierRequestsLateReading() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        // The app's one late reader, which the background owner shares; nothing is read aloud in this test.
+        val reader = LatestVoiceReplies(
+            AudioApi(createHttpClient(MockEngine { respond("", HttpStatusCode.ServiceUnavailable) }, PersistentCookiesStorage(InMemoryKeyValueStore()))),
+            FakePlayer(), backgroundScope, enabled = { true }, account = { "acct-A" },
+        )
+        val call = FakeLiveCall()
+        val f = createFixture(dispatcher, phoneLive = true, admitUserVoiceService = true, liveCall = call, latestVoiceReplies = reader)
+        val session = assertNotNull(f.host.session.value)
+        // An earlier Talk request in this chat is the latest input: its later finals would be read.
+        val earlier = reader.voiceInput()
+        reader.follow(session, f.gateway, session.profile, earlier)
+        assertSame(session, reader.armedChat)
+
+        assertTrue(f.owner.startWake(2_500))
+        repeat(5) {
+            runCurrent()
+            advanceTimeBy(100)
+        }
+        assertTrue(call.connected)
+        assertFalse(reader.isLatest(earlier), "what is said in the call is the newer input")
+        assertNull(reader.armedChat, "nothing earlier is read once the call is over")
+
+        f.owner.voice.stopChat()
+        runCurrent()
     }
 
     @Test

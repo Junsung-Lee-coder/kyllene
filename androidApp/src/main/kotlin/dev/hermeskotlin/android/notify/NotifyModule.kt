@@ -71,6 +71,9 @@ val notifyModule = module {
             keepAlive = get(),
             speechStreams = get(),
             deviceLock = get(),
+            // A hidden Talk request is the latest input: nothing earlier is read after it, and it arms nothing itself.
+            latestVoiceReplies = get(),
+            readsLaterFinals = false,
         )
         BackgroundTalkController(
             host = get(),

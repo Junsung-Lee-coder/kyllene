@@ -16,6 +16,7 @@ import dev.hermeskotlin.core.sessions.SessionsApi
 import dev.hermeskotlin.core.settings.SettingsStore
 import dev.hermeskotlin.core.storage.InMemoryKeyValueStore
 import dev.hermeskotlin.core.voice.AudioApi
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import dev.hermeskotlin.core.voice.Recording
 import dev.hermeskotlin.core.voice.SpeechPlayer
 import dev.hermeskotlin.core.voice.SpokenAudio
@@ -47,6 +48,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -227,6 +229,7 @@ class HeadsetBackgroundTalkTest {
         authorized: Boolean = true,
         socket: TalkFixtures.Socket? = null,
         cancelDrain: CompletableDeferred<Unit>? = null,
+        latestVoiceReplies: LatestVoiceReplies? = null,
     ): TalkHarness {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val store = InMemoryKeyValueStore()
@@ -267,6 +270,9 @@ class HeadsetBackgroundTalkTest {
             scope = backgroundScope,
             appScope = backgroundScope,
             keepAlive = keeper,
+            // As the app builds the hidden controller: it shares the one late reader, and arms nothing of its own.
+            latestVoiceReplies = latestVoiceReplies,
+            readsLaterFinals = false,
         )
         lateinit var harness: TalkHarness
         val controller = BackgroundTalkController(
@@ -576,6 +582,35 @@ class HeadsetBackgroundTalkTest {
         assertEquals(1, socket.submits.value.size)
         assertNull(h.player.started.tryReceive().getOrNull(), "A late reply is not spoken by the ended owner")
         h.controller.stop()
+    }
+
+    @Test
+    fun hiddenTalkSubmitRetiresAnEarlierRequestsLateReadingAndArmsNoneOfItsOwn() = runTest {
+        val socket = TalkFixtures.Socket()
+        // The app's one late reader, which the hidden controller shares; nothing is read aloud in this test.
+        val reader = LatestVoiceReplies(
+            audioApi("unused", mutableListOf(), StandardTestDispatcher(testScheduler)), FakePlayer(), backgroundScope,
+            enabled = { true }, account = { "acct-A" },
+        )
+        val h = createHarness(transcript = "Dim the lights", openStoredSessionId = "stored-9", socket = socket, latestVoiceReplies = reader)
+        val session = h.host.session.value!!
+        session.state.first { it.attachment is Attachment.Attached }
+        assertEquals("stored-9", h.controller.verifiedTarget()?.storedSessionId)
+        // An earlier Talk request in this chat is the latest input: its later finals would be read.
+        val earlier = reader.voiceInput()
+        reader.follow(session, gateway, null, earlier)
+        assertSame(session, reader.armedChat)
+        try {
+            assertTrue(h.controller.onPress(down = true, repeat = 0, downTime = 50_000L, device = 21))
+            assertEquals(1, h.recorder.started.receive())
+            assertTrue(reader.isLatest(earlier), "a recording not sent yet is no input taken for sending")
+            assertTrue(h.controller.onPress(down = true, repeat = 0, downTime = 50_100L, device = 21))
+            socket.submits.first { it.isNotEmpty() }
+            assertFalse(reader.isLatest(earlier), "the hidden request is the latest input now")
+            assertNull(reader.armedChat, "nothing earlier is read after it, and its own later finals aren't enrolled")
+        } finally {
+            h.controller.stop()
+        }
     }
 
     @Test
