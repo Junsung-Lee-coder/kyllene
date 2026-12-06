@@ -16,13 +16,20 @@ import android.speech.SpeechRecognizer
 import dev.hermeskotlin.wearlink.AndroidWakeRecognizer
 import dev.hermeskotlin.wearlink.WAKE_PLAYBACK_COOLDOWN_MS
 import dev.hermeskotlin.wearlink.WAKE_SCREEN_WINDOW_MS
+import dev.hermeskotlin.wearlink.ReplyPhase
+import dev.hermeskotlin.wearlink.ReplySpeech
+import dev.hermeskotlin.wearlink.ReplyUpdate
 import dev.hermeskotlin.wearlink.WatchScope
 import dev.hermeskotlin.wearlink.WatchWakeSettings
+import dev.hermeskotlin.wearlink.WearJson
+import dev.hermeskotlin.wearlink.WearPaths
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,7 +41,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowMediaPlayer
 import org.robolectric.shadows.ShadowSpeechRecognizer
+import org.robolectric.util.ReflectionHelpers
 import java.time.Duration
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -520,6 +529,88 @@ class WatchBackgroundWakeRedTest {
         idle(100)
         assertFalse(owner.capturing.value, "Stop must cancel unsent feature-owned recording immediately")
         assertEquals(2, submittedAudio.size, "cancelled unsent recording must never be submitted")
+    }
+
+    @Test
+    fun watchHiddenWindowOpensAgainOnceAVoicedReplyHasBeenReadToItsEnd() {
+        grantWakePermissions()
+        shadowOf(powerManager).setIsInteractive(true)
+        recognitionService("com.example.speech", "com.example.speech.Recognizer")
+        val players = mutableListOf<ShadowMediaPlayer>()
+        ShadowMediaPlayer.setMediaInfoProvider { ShadowMediaPlayer.MediaInfo(600_000, -1) }
+        ShadowMediaPlayer.setCreateListener { _, player -> players += player }
+
+        val scope = WatchScope(gateway = "https://hermes.example", profile = "default")
+        val store = WatchStore(app)
+        store.phoneScope = scope
+        store.setChat("chat-1", "Work", scope = scope)
+        store.setLive(false)
+        store.setWake(WatchWakeSettings(enabled = true, phrases = "nova", endSilenceMs = 2_500))
+        store.setBackgroundWake(true)
+
+        // The watch's real reply voice and link, told to the wake as the app tells its own.
+        val linkScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val speech = SpeechOut(app)
+        val link = WatchLink(app, store, speech, linkScope, WatchRings(app))
+        ReflectionHelpers.getField<MutableStateFlow<WatchTurn?>>(link, "_turn").value =
+            WatchTurn("ask", null, ReplyUpdate("ask", ReplyPhase.Working, chatId = "chat-1", scope = scope))
+        val wake = WatchWake(
+            context = app,
+            store = store,
+            standby = app.wakeStandby,
+            speaking = speech.speaking,
+            callActiveFlow = MutableStateFlow(false),
+            claimWake = { true },
+            backgroundCommand = { _, _ -> false },
+            submittedBusy = { link.wakeTurnBusy() },
+            backgroundRecognizer = AndroidWakeRecognizer(
+                context = app,
+                onDeviceAvailable = { true },
+                onDeviceOnly = true,
+                createOnDevice = { SpeechRecognizer.createSpeechRecognizer(it) },
+                korean = { false },
+            ),
+        ).also { activeWakes += it }
+        try {
+            wake.start()
+            wake.appShown()
+            idle(200)
+            val startIntent = assertNotNull(shadowOf(app).nextStartedService)
+            Robolectric.buildService(WatchWakeService::class.java, startIntent).create().startCommand(0, 0)
+            assertTrue(wake.standbyArmed.value)
+            wake.appHidden()
+            wake.inApp = null
+
+            // A request's reply comes with the gateway's voice.
+            link.onMessage(WearPaths.REPLY, WearJson.encode(ReplyUpdate("ask", ReplyPhase.Done, chatId = "chat-1",
+                scope = scope, seq = 1, speech = ReplySpeech.Coming)))
+            idle()
+            link.onSpeech(WearPaths.speechPath("ask", 0, 1, "audio/wav"), ByteArray(64))
+            idle()
+            val clip = players.single()
+            clip.invokePreparedListener()
+            idle()
+            assertTrue(speech.speaking.value, "fixture: the reply is being read")
+
+            // While it is read, the window stays shut.
+            idle(WAKE_PLAYBACK_COOLDOWN_MS + 1_000L)
+            screenOffThenOn()
+            assertNull(ShadowSpeechRecognizer.getLatestSpeechRecognizer(), "hidden wake listened over the reply being read")
+
+            // Read to its end, the next time the screen comes on it listens again.
+            clip.invokeCompletionListener()
+            idle()
+            assertFalse(speech.speaking.value)
+            idle(WAKE_PLAYBACK_COOLDOWN_MS + 1_000L)
+            screenOffThenOn()
+            assertNotNull(
+                ShadowSpeechRecognizer.getLatestSpeechRecognizer(),
+                "hidden wake never listened again after the reply had been read to its end",
+            )
+        } finally {
+            speech.release()
+            linkScope.cancel()
+        }
     }
 
     @Test

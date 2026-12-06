@@ -268,6 +268,90 @@ class WatchLateSpeechTest {
         assertEquals("ring-chat", store.chat.value.id)
     }
 
+    @Test fun theHiddenWakeGuardLetsGoOnceTheRepliesVoiceHasEnded() {
+        val link = replyReceiver()
+        link.immediate(ReplySpeech.Coming, seq = 1)
+        assertTrue(link.wakeTurnBusy(), "the reply's voice is still to come")
+        link.onSpeech(WearPaths.speechPath("ask", 0, 2, "audio/wav"), ByteArray(64))
+        shadowOf(Looper.getMainLooper()).idle()
+        val first = clips.single()
+        ready(first)
+        assertEquals(ShadowMediaPlayer.State.STARTED, first.state)
+        assertTrue(link.wakeTurnBusy(), "the reply is being read")
+        first.invokeCompletionListener()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(link.wakeTurnBusy(), "its second clip is still to come")
+        link.onSpeech(WearPaths.speechPath("ask", 1, 2, "audio/wav"), ByteArray(64))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(2, clips.size)
+        val second = clips.last()
+        ready(second)
+        assertTrue(link.wakeTurnBusy())
+        second.invokeCompletionListener()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(player.speaking.value)
+        assertEquals(ReplySpeech.Coming, link.turn.value?.update?.speech, "fixture: nothing tells the turn its voice has ended")
+        assertFalse(link.wakeTurnBusy(), "hidden wake stayed shut after the reply had been read to its end")
+    }
+
+    @Test fun theHiddenWakeGuardLetsGoWhenTheRepliesVoiceNeverComes() {
+        val link = replyReceiver()
+        link.immediate(ReplySpeech.Coming, seq = 1)
+        assertTrue(link.wakeTurnBusy())
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        assertFalse(link.wakeTurnBusy(), "hidden wake stayed shut for a voice that never came")
+    }
+
+    @Test fun theHiddenWakeGuardLetsGoWhenTheRestOfTheRepliesVoiceIsLost() {
+        val link = replyReceiver()
+        link.immediate(ReplySpeech.Coming, seq = 1)
+        link.onSpeech(WearPaths.speechPath("ask", 0, 2, "audio/wav"), ByteArray(64))
+        shadowOf(Looper.getMainLooper()).idle()
+        val first = clips.single()
+        ready(first)
+        first.invokeCompletionListener()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(link.wakeTurnBusy(), "its second clip may still come")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        assertFalse(player.speaking.value)
+        assertFalse(link.wakeTurnBusy(), "hidden wake stayed shut for a clip that never came")
+    }
+
+    @Test fun theHiddenWakeGuardLetsGoWhenTheRepliesVoiceIsStopped() {
+        val link = replyReceiver()
+        link.immediate(ReplySpeech.Coming, seq = 1)
+        link.onSpeech(WearPaths.speechPath("ask", 0, 2, "audio/wav"), ByteArray(64))
+        shadowOf(Looper.getMainLooper()).idle()
+        ready(clips.single())
+        assertTrue(link.wakeTurnBusy())
+        player.stop() // What silencing the reply does to its voice; the turn on screen stays as it was.
+        assertEquals(ReplySpeech.Coming, link.turn.value?.update?.speech)
+        assertFalse(link.wakeTurnBusy(), "hidden wake stayed shut after the reply's voice was stopped")
+    }
+
+    @Test fun aLaterResultBeingGotReadyOrReadHoldsTheHiddenWakeGuardShut() {
+        val link = replyReceiver()
+        link.immediate(ReplySpeech.Off, seq = 1) // The reply itself has no voice: only the later result is in the way.
+        assertFalse(link.wakeTurnBusy())
+        val answer = CompletableDeferred<Boolean>()
+        offer { answer.await() }
+        val clip = clips.single() as RoutedLatePlayer
+        ready(clip)
+        assertFalse(player.speaking.value, "fixture: nothing is heard yet")
+        assertTrue(link.wakeTurnBusy(), "hidden wake could open while a later result was being got ready")
+        answer.complete(true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(clip.audible)
+        assertTrue(link.wakeTurnBusy(), "hidden wake could open while a later result was read")
+        clip.invokeCompletionListener()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(link.wakeTurnBusy(), "hidden wake stayed shut after the later result had been read")
+        // One the phone refuses is let go, and the guard with it.
+        offer(report = 8) { false }
+        ready(clips.last())
+        assertFalse(link.wakeTurnBusy(), "hidden wake stayed shut after a later result was refused")
+    }
+
     @Test fun doneComingReservesThePlayerUntilTheSlowImmediateClipFinishes() {
         val link = replyReceiver()
         link.immediate(ReplySpeech.Coming, seq = 1)
