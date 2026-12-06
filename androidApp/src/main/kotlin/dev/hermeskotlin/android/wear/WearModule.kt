@@ -1,13 +1,23 @@
 package dev.hermeskotlin.android.wear
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.media.AudioManager
+import androidx.core.content.ContextCompat
 import dev.hermeskotlin.android.pebble.PebbleOutbox
 import dev.hermeskotlin.android.pebble.PebbleRequests
 import dev.hermeskotlin.android.pebble.PebbleRinger
 import dev.hermeskotlin.android.pebble.RoutingOutbox
+import dev.hermeskotlin.android.wake.PhoneWakeController
+import dev.hermeskotlin.android.wake.PhoneWakeStandbyKeeper
+import dev.hermeskotlin.core.voice.DeviceLock
+import dev.hermeskotlin.core.voice.VoiceKeepAlive
 import dev.hermeskotlin.core.wear.WatchOutbox
 import dev.hermeskotlin.core.wear.WatchRelay
+import dev.hermeskotlin.ui.voice.BackgroundWakeVoiceKeepAlive
 import dev.hermeskotlin.ui.voice.CatalogueWatchCallWords
 import dev.hermeskotlin.core.voice.LatestVoiceReplies
+import dev.hermeskotlin.ui.voice.PhoneBackgroundVoiceOwner
 import dev.hermeskotlin.ui.voice.WatchCalls
 import dev.hermeskotlin.ui.calls.PhoneCallModel
 import org.koin.android.ext.koin.androidContext
@@ -15,7 +25,6 @@ import org.koin.core.module.dsl.viewModel
 import org.koin.core.module.dsl.viewModelOf
 import org.koin.core.qualifier.named
 import org.koin.dsl.module
-import dev.hermeskotlin.android.wake.PhoneWakeController
 
 /** Qualifier for the flavor-provided Wear OS [WatchOutbox] (`PhoneOutbox` in `full`, no-op in `foss`). */
 val wearOsOutbox = named("wearOsOutbox")
@@ -47,8 +56,48 @@ val wearModule = module {
             latestReplies = get<LatestVoiceReplies>(),
         )
     }
-    // The phone's wake phrase, in the app only.
-    single { PhoneWakeController(androidContext(), get(), get(), get()) }
+    single { PhoneWakeStandbyKeeper(androidContext()) }
+    single {
+        val standby = get<PhoneWakeStandbyKeeper>()
+        BackgroundWakeVoiceKeepAlive(get<VoiceKeepAlive>()) { standby.armed.value }
+    }
+    single {
+        val ctx = androidContext()
+        val standby = get<PhoneWakeStandbyKeeper>()
+        PhoneBackgroundVoiceOwner(
+            host = get(),
+            gateways = get(),
+            auth = get(),
+            connection = get(),
+            settings = get(),
+            audio = get(),
+            recorder = get(),
+            player = get(),
+            appScope = get(),
+            keepAlive = get(),
+            speechStreams = getOrNull(),
+            deviceLock = getOrNull() ?: DeviceLock.None,
+            liveCalls = getOrNull(),
+            canRecord = {
+                ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                    ctx.getSystemService(AudioManager::class.java)?.isMicrophoneMute != true
+            },
+            standbyArmed = { standby.armed.value },
+        )
+    }
+    // The phone's wake phrase, foreground and optional on-device background standby.
+    single {
+        val owner = get<PhoneBackgroundVoiceOwner>()
+        PhoneWakeController(
+            context = androidContext(),
+            settings = get(),
+            visibility = get(),
+            relay = get(),
+            standby = get(),
+            backgroundWake = owner::startWake,
+            onStopBackgroundCapture = owner::onStandbyStopped,
+        )
+    }
     // The watch's live calls are kept with the phone's (LiveTranscripts).
     single { WatchCalls(get(), get(), get(), get(), get(), transcripts = get()) }
     single { WearRequests(get(), get()) }
