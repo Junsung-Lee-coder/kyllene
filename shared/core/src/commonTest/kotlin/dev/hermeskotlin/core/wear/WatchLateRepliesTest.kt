@@ -534,6 +534,28 @@ class WatchLateRepliesTest {
         } finally { s.relay.close() }
     }
 
+    @Test fun anAskOvertakenByATextNoticeBeforeItWasSentEndsOnItsOwnSequence() = runTest(timeout = 10.seconds) {
+        val s = rig(holdTranscribe = true)
+        try {
+            s.beginRecorded()
+            s.transcriptionEntered.await()
+            // The watch typed something newer, and that text's own ask never arrives.
+            s.relay.textInput(watchNode, WatchInput(s.latest.phoneEpoch(watchNode), 2))
+            s.transcribe!!.complete(Unit)
+            s.relay.busy.first { !it }
+            runCurrent()
+            val told = s.outbox.replies().filter { it.askId == "review" }
+            assertEquals(ReplyPhase.Failed, told.last().phase, "an ask given up before it was sent ends with its own reply")
+            assertEquals(1, told.count { it.phase == ReplyPhase.Failed })
+            assertTrue(told.size > 1, "fixture: it had already told the watch it was transcribing")
+            assertEquals((1..told.size).toList(), told.map { it.seq }, "on the ask's own sequence, after what it told before")
+            assertEquals(null, told.last().chatId)
+            assertEquals(null, told.last().scope)
+            assertEquals(0, s.gateway.sent("prompt.submit").size, "nothing of it went to the gateway")
+            assertEquals(null, s.latest.armedChat)
+        } finally { s.relay.close() }
+    }
+
     @Test fun aFrameThatComesAgainAfterItsAskWasDispatchedIsNeverToldItFailed() = runTest(timeout = 10.seconds) {
         val s = rig()
         try {
