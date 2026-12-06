@@ -235,10 +235,30 @@ class WatchLateSpeechTest {
         ReflectionHelpers.setField(link, "unsettledAsk", "ask")
         assertTrue(link.wakeTurnBusy(), "a timeout doesn't prove the request never ran on the phone")
         // The phone says the ask never began: its own end, which is what lets hidden wake go on.
-        link.onMessage(WearPaths.REPLY, WearJson.encode(ReplyUpdate("ask", ReplyPhase.Failed, chatId = "chat", scope = owner,
-            seq = 1, error = "The connection to your phone changed. Ask again.")))
+        link.onMessage(WearPaths.REPLY, WearJson.encode(ReplyUpdate("ask", ReplyPhase.Failed, seq = 1,
+            error = "Your phone didn't start this request. Ask again.")))
         shadowOf(Looper.getMainLooper()).idle()
         assertFalse(link.wakeTurnBusy())
+    }
+
+    @Test fun aRefusalWithNoChatOrScopeSettlesOnlyItsOwnAskAndLeavesTheSelectedChat() {
+        val link = replyReceiver()
+        val owner = WatchScope("https://gateway.example", "personal")
+        ReflectionHelpers.setField(link, "unsettledAsk", "ask")
+        // Another chat was picked (a ring answered) while the ask stayed on screen.
+        val store = ReflectionHelpers.getField<WatchStore>(link, "store")
+        store.setChat("ring-chat", "Ring", scope = owner)
+        // A refusal of some other ask settles nothing here.
+        link.onMessage(WearPaths.REPLY, WearJson.encode(ReplyUpdate("other", ReplyPhase.Failed, seq = 1, error = "refused")))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(link.wakeTurnBusy())
+        assertEquals(ReplyPhase.Working, link.turn.value?.update?.phase)
+        // Its own, as the phone sends it: the ask ends, and the selection stays where it was put.
+        link.onMessage(WearPaths.REPLY, WearJson.encode(ReplyUpdate("ask", ReplyPhase.Failed, seq = 1, error = "refused")))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(link.wakeTurnBusy())
+        assertEquals(ReplyPhase.Failed, link.turn.value?.update?.phase)
+        assertEquals("ring-chat", store.chat.value.id)
     }
 
     @Test fun doneComingReservesThePlayerUntilTheSlowImmediateClipFinishes() {

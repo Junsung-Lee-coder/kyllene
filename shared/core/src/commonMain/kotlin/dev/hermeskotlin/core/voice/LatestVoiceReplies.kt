@@ -120,8 +120,10 @@ class LatestVoiceReplies(
     }
 
     private data class WatchClock(val link: String, val order: Long = 0, val askId: String? = null)
+    /** [taken]: the highest ordinal this process took an Ask at from each node it stamped; kept when a link retires. */
     private data class Inputs(val latest: Long = 0, val phone: Long = 0, val dispatch: Long = 0,
-                              val watches: Map<String, WatchClock> = emptyMap())
+                              val watches: Map<String, WatchClock> = emptyMap(),
+                              val taken: Map<String, Long> = emptyMap())
 
     /** One accepted ordinary Ask, distinct from permission to follow its later results. */
     internal class WatchDispatch(val node: String, val link: String, val order: Long, val askId: String, val serial: Long,
@@ -140,7 +142,8 @@ class LatestVoiceReplies(
             if (held != null) return "$process:${was.phone}:${held.link}"
             val clock = WatchClock(Uuid.random().toString())
             val watches = (was.watches + (node to clock)).entries.toList().takeLast(16).associate { it.toPair() }
-            if (inputs.compareAndSet(was, was.copy(watches = watches))) return "$process:${was.phone}:${clock.link}"
+            val taken = (was.taken + (node to (was.taken[node] ?: 0L))).entries.toList().takeLast(16).associate { it.toPair() }
+            if (inputs.compareAndSet(was, was.copy(watches = watches, taken = taken))) return "$process:${was.phone}:${clock.link}"
         }
     }
 
@@ -215,7 +218,8 @@ class LatestVoiceReplies(
             val late = !text && input.phoneEpoch == "$process:${was.phone}:${clock.link}"
             val newInput = late || (text && input.order > clock.order)
             val next = was.copy(latest = was.latest + if (newInput) 1 else 0, dispatch = was.dispatch + 1,
-                watches = was.watches + (node to clock.copy(order = input.order, askId = askId)))
+                watches = was.watches + (node to clock.copy(order = input.order, askId = askId)),
+                taken = was.taken + (node to maxOf(was.taken[node] ?: 0L, input.order)))
             if (!inputs.compareAndSet(was, next)) continue
             if (newInput) clearOlder(next.latest)
             return WatchDispatch(node, clock.link, input.order, askId, next.dispatch,
@@ -233,11 +237,22 @@ class LatestVoiceReplies(
     }
 
     /**
-     * The Ask [node]'s current link took at [order] or after it, if any. An Ask refused or dropped before that one is
-     * that Ask again, or one the Watch has asked past: only that Ask's own end is owed.
+     * The Ask [node]'s current link took at [order] or after it, if any: for an Ask taken here and then dropped before
+     * it was sent on, whether the Watch has asked since, so that only that later Ask's own end is owed.
      */
     internal fun watchAskSince(node: String, order: Long): String? =
         inputs.load().watches[node]?.takeIf { it.order >= order }?.askId
+
+    /**
+     * Whether this process can show it never took the Ask [node] stamped [input]: it wrote that stamp itself, so no
+     * other process could take the frame, and every Ask it took from that node, on this link or one retired since, came
+     * before it. False for whatever it can't show: another process's stamp, a node it holds no record of, or an Ask
+     * at or below one it took, which may be that Ask's frame come again.
+     */
+    internal fun neverTookWatchAsk(node: String, input: WatchInput): Boolean {
+        if ((input.dispatchEpoch ?: input.phoneEpoch).substringBefore(':') != process) return false
+        return inputs.load().taken[node]?.let { input.order > it } == true
+    }
 
     private fun unlisten(was: Armed) {
         was.watch?.retire()
