@@ -23,6 +23,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -76,9 +77,15 @@ class WatchLateSpeechTest {
         shadowOf(Looper.getMainLooper()).idle()
     }
 
-    private fun offer(index: Int = 0, count: Int = 1, permit: suspend () -> Boolean = { true }) {
+    private fun offer(index: Int = 0, count: Int = 1, report: Int = 7, permit: suspend () -> Boolean = { true }) {
         val route = assertNotNull(player.lateRoute())
-        player.lateClip("late:ask:7", index, count, "audio/wav", ByteArray(64), route, scope, { current }, permit)
+        player.lateClip("late:ask:$report", index, count, "audio/wav", ByteArray(64), route, scope, { current }, permit)
+    }
+
+    /** The platform says where the muted player goes; until then it stays in its route check. */
+    private fun routeReported() {
+        RoutedLatePlayer.platformOutput = speaker
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
     }
 
     @Test fun onlyTheCurrentPairedOriginAndAdoptedChatCanQueueAudio() {
@@ -378,6 +385,186 @@ class WatchLateSpeechTest {
         ready(first)
         assertEquals(ShadowMediaPlayer.State.STARTED, first.state)
         assertEquals(0, selection)
+    }
+
+    @Test fun aClipWhoseTicketNewerPhoneInputRetiredDuringTheMutedRouteCheckNeverSounds() {
+        // The phone's start handler as this clip's request reaches it: yes while the request is still the latest input,
+        // no once newer input on the phone has retired it.
+        var latest = true
+        RoutedLatePlayer.platformOutput = null
+        offer { latest }
+        val clip = clips.single() as RoutedLatePlayer
+        ready(clip)
+        assertEquals(ShadowMediaPlayer.State.STARTED, clip.state, "fixture: the muted player is finding its route")
+        assertFalse(clip.audible)
+        latest = false // Text is sent on the phone meanwhile.
+        routeReported()
+        assertFalse(clip.audible, "a clip sounded although newer phone input had retired its ticket during the route check")
+        assertFalse(player.speaking.value)
+    }
+
+    @Test fun thePhoneIsAskedOnlyOnceTheMutedPlayerIsOnItsRouteAndThenTheClipSounds() {
+        var asked = 0
+        RoutedLatePlayer.platformOutput = null
+        offer { asked++; true }
+        val clip = clips.single() as RoutedLatePlayer
+        ready(clip)
+        assertEquals(0, asked, "the phone was asked before the route was known: its answer can be out of date by the time the clip sounds")
+        routeReported()
+        assertEquals(1, asked)
+        assertTrue(clip.audible)
+        assertTrue(player.speaking.value)
+    }
+
+    @Test fun aClipShorterThanThePhonesAnswerIsStillReadFromItsStartOnce() {
+        ShadowMediaPlayer.setMediaInfoProvider { ShadowMediaPlayer.MediaInfo(1_000, -1) }
+        val answer = CompletableDeferred<Boolean>()
+        offer { answer.await() }
+        val clip = clips.single() as RoutedLatePlayer
+        ready(clip)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(3))
+        assertFalse(clip.audible)
+        answer.complete(true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(clip.audible, "the clip ran out unheard while the phone was asked")
+        assertTrue(player.speaking.value)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1_100))
+        assertFalse(player.speaking.value, "the clip was not read to its end")
+        assertEquals(1, clips.size)
+    }
+
+    @Test fun aYesThatComesAfterItsClipWasStoppedSoundsNeitherItNorTheClipThatFollowed() {
+        val stale = CompletableDeferred<Boolean>()
+        offer { stale.await() }
+        val stopped = clips.single() as RoutedLatePlayer
+        ready(stopped)
+        player.stop() // As silencing the watch or picking another chat does.
+        val own = CompletableDeferred<Boolean>()
+        offer(report = 8) { own.await() }
+        assertEquals(2, clips.size)
+        val next = clips.last() as RoutedLatePlayer
+        ready(next)
+        stale.complete(true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(stopped.audible, "an answer that came after its clip was stopped let it sound")
+        assertFalse(next.audible, "another clip's answer let this one sound")
+        own.complete(true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(next.audible)
+        assertFalse(stopped.audible)
+    }
+
+    @Test fun aPhoneThatDoesNotAnswerInTimeIsARefusalAndItsLateYesSoundsNothing() {
+        val answer = CompletableDeferred<Boolean>()
+        // As the link asks: the phone has five seconds.
+        offer { withTimeoutOrNull(5_000) { answer.await() } == true }
+        val clip = clips.single() as RoutedLatePlayer
+        ready(clip)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(5))
+        assertNotEquals(ShadowMediaPlayer.State.STARTED, clip.state, "the player was not let go when the phone didn't answer")
+        answer.complete(true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(clip.audible)
+        assertFalse(player.speaking.value)
+    }
+
+    @Test fun theSameClipDeliveredAgainIsNeitherQueuedTwiceNorReadTwice() {
+        // The phone grants each clip's start once.
+        var granted = false
+        var asked = 0
+        val once: suspend () -> Boolean = {
+            asked++
+            val first = !granted
+            granted = true
+            first
+        }
+        offer(permit = once)
+        offer(permit = once) // Again while the first copy is being got ready.
+        val clip = clips.single() as RoutedLatePlayer
+        ready(clip)
+        assertTrue(clip.audible)
+        offer(permit = once) // And again while it sounds.
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, clips.size)
+        assertEquals(1, asked)
+        clip.invokeCompletionListener()
+        shadowOf(Looper.getMainLooper()).idle()
+        offer(permit = once) // Once more after it has ended: only the phone can tell it was read.
+        assertEquals(2, clips.size)
+        val again = clips.last() as RoutedLatePlayer
+        ready(again)
+        assertEquals(2, asked)
+        assertFalse(again.audible, "the same clip was read twice")
+        assertFalse(player.speaking.value)
+    }
+
+    @Test fun theClipsOfOneReadingAreAskedForInOrderEachWhenItsOwnTurnComes() {
+        val asked = mutableListOf<Int>()
+        offer(index = 0, count = 2) { asked += 0; true }
+        offer(index = 1, count = 2) { asked += 1; true }
+        val first = clips.single() as RoutedLatePlayer
+        ready(first)
+        assertEquals(listOf(0), asked)
+        assertTrue(first.audible)
+        first.invokeCompletionListener()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(2, clips.size)
+        val second = clips.last() as RoutedLatePlayer
+        ready(second)
+        assertEquals(listOf(0, 1), asked)
+        assertTrue(second.audible)
+        second.invokeCompletionListener()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(player.speaking.value)
+        assertEquals(2, clips.size)
+    }
+
+    @Test fun newerPhoneInputAfterTheAnswerLeavesTheSoundingClipAndRefusesTheNext() {
+        var latest = true
+        offer(index = 0, count = 2) { latest }
+        offer(index = 1, count = 2) { latest }
+        val first = clips.single() as RoutedLatePlayer
+        ready(first)
+        assertTrue(first.audible)
+        latest = false // Text on the phone once it has answered for the first clip, which sounds by now.
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(ShadowMediaPlayer.State.STARTED, first.state, "newer input cut a clip that was already sounding")
+        assertTrue(player.speaking.value)
+        first.invokeCompletionListener()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(2, clips.size)
+        val second = clips.last() as RoutedLatePlayer
+        ready(second)
+        assertFalse(second.audible, "the next clip sounded after newer phone input")
+        assertFalse(player.speaking.value)
+    }
+
+    @Test fun aLateClipFromAnotherPhoneAskChatOrOwnerIsNotQueuedNorOneWhoseOriginWasReplacedStarted() {
+        val link = replyReceiver()
+        val owner = WatchScope("https://gateway.example", "personal")
+        val route = assertNotNull(player.lateRoute())
+        ReflectionHelpers.setField(link, "phoneNode", "phone")
+        ReflectionHelpers.setField(link, "profileChecked", true)
+        ReflectionHelpers.setField(link, "lateEpoch", "process:0:link")
+        ReflectionHelpers.setField(link, "lateOrigin", LateWatchOrigin("phone", "ask", owner, route))
+        link.onMessage(WearPaths.REPLY, WearJson.encode(ReplyUpdate("ask", ReplyPhase.Done, chatId = "adopted",
+            scope = owner, seq = 2)), "phone")
+        shadowOf(Looper.getMainLooper()).idle()
+        val clip = LateWatchClip("ask", owner, "adopted", 7, 0, 1, "audio/wav")
+        link.onLateSpeech(clip.write(ByteArray(64)), "other-phone")
+        link.onLateSpeech(clip.copy(askId = "earlier").write(ByteArray(64)), "phone")
+        link.onLateSpeech(clip.copy(chatId = "elsewhere").write(ByteArray(64)), "phone")
+        link.onLateSpeech(clip.copy(scope = owner.copy(profile = "other")).write(ByteArray(64)), "phone")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(clips.isEmpty(), "a clip that isn't this request's own was queued")
+        link.onLateSpeech(clip.write(ByteArray(64)), "phone")
+        shadowOf(Looper.getMainLooper()).idle()
+        val queued = clips.single() as RoutedLatePlayer
+        // The same request again, as a newer Talk request makes it: what was queued for the earlier one doesn't start.
+        ReflectionHelpers.setField(link, "lateOrigin", LateWatchOrigin("phone", "ask", owner, route))
+        ready(queued)
+        assertNotEquals(ShadowMediaPlayer.State.STARTED, queued.state, "a clip queued for a replaced origin was started")
+        assertFalse(queued.audible)
     }
 }
 
