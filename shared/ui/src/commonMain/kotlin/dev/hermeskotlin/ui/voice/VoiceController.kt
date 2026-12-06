@@ -657,7 +657,7 @@ class VoiceController(
                 val mayOpenQuestion = openingExistingQuestion || !session.usesCanonicalControls()
                 openingExistingQuestion = false
                 val turn = async {
-                    val reply = ChatSession.ManualReply(atDispatch = retireAtDispatch, beforeDispatch = beforeWakePrompt)
+                    val reply = ChatSession.ManualReply(retireAtDispatch, beforeWakePrompt)
                     try {
                         converseOnce(session, gateway, profile, MANUAL_TALK, null, manualReply = reply, mayOpenQuestion = mayOpenQuestion)
                     } finally {
