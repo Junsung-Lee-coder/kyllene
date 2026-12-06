@@ -32,7 +32,6 @@ import dev.hermeskotlin.core.wear.WatchRelay
 import dev.hermeskotlin.ui.voice.BackgroundTalkAudioGate
 import dev.hermeskotlin.ui.voice.BackgroundTalkController
 import dev.hermeskotlin.ui.voice.VoiceController
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import org.koin.android.ext.koin.androidApplication
