@@ -8,8 +8,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -165,16 +163,6 @@ data class ServerRequest(
 data class SentRequest(val method: String, val sessionId: String?, val atMillis: Long)
 
 /**
- * Where one frame goes onto the socket, for a caller that acts on it. [mayGo] is asked last, with the send lock held
- * and the frame next onto the socket: false sends nothing and ends the send as a cancellation, with [refused] set.
- * [gone] runs once the socket has taken the frame, after the send lock is given back, so never for a frame that was
- * refused, cancelled while it waited its turn, or failed.
- */
-internal class SendEdge(val mayGo: () -> Boolean, val gone: () -> Unit) {
-    var refused = false
-}
-
-/**
  * JSON-RPC 2.0 peer over the dashboard WebSocket (tui_gateway/ws.py + apps/shared/json-rpc-channel.ts).
  *
  * Call [run] to pump the socket; it returns only by throwing (closed, heartbeat timeout).
@@ -309,21 +297,15 @@ class JsonRpcClient(
         boundary.handoff()
     }
 
-    /** [request], with [edge] asked and told where its frame goes onto the socket; a null [edge] is [request] itself. */
-    internal suspend fun requestAtEdge(method: String, params: JsonObject, edge: SendEdge?): JsonElement =
-        request(method, params, 30_000, null, edge)
-
     private suspend fun request(
-        method: String, params: JsonObject, timeoutMs: Long, boundary: ResumeBoundary?, edge: SendEdge? = null,
+        method: String, params: JsonObject, timeoutMs: Long, boundary: ResumeBoundary?,
     ): JsonElement {
-        if (!sessionAuthority) return call(method, params, timeoutMs, boundary, edge)
+        if (!sessionAuthority) return call(method, params, timeoutMs, boundary)
         val sent = authorityRequests.prepare(method, params)
-        return call(method, sent, timeoutMs, boundary, edge).also { authorityRequests.answered(method, sent, it) }
+        return call(method, sent, timeoutMs, boundary).also { authorityRequests.answered(method, sent, it) }
     }
 
-    private suspend fun call(
-        method: String, params: JsonObject, timeoutMs: Long, boundary: ResumeBoundary?, edge: SendEdge?,
-    ): JsonElement {
+    private suspend fun call(method: String, params: JsonObject, timeoutMs: Long, boundary: ResumeBoundary?): JsonElement {
         // Nothing will answer on a link that is gone; say so now rather than after the timeout.
         closedWith?.let { throw it }
         val deferred = CompletableDeferred<JsonElement>()
@@ -346,7 +328,7 @@ class JsonRpcClient(
             try {
                 // A cast, not jsonPrimitive: a request whose session_id isn't a string must still go out.
                 _sent.tryEmit(SentRequest(method, (params["session_id"] as? JsonPrimitive)?.contentOrNull, clock()))
-                sendText(frame, edge)
+                sendText(frame)
                 // withTimeout would throw a cancellation, indistinguishable from the caller being cancelled.
                 return withTimeoutOrNull(timeoutMs) { deferred.await() } ?: throw RpcTimeoutException(method)
             } finally {
@@ -361,17 +343,11 @@ class JsonRpcClient(
      * Answers server request [id], live or replayed from `open_requests`. A late answer is harmless:
      * the gateway drops responses for requests that are no longer open.
      */
-    suspend fun respond(id: String, result: JsonElement) = respondAtEdge(id, result, null)
-
-    /** [respond], with [edge] asked and told where its frame goes onto the socket; a null [edge] is [respond] itself. */
-    internal suspend fun respondAtEdge(id: String, result: JsonElement, edge: SendEdge?) {
-        val frame = encode(buildJsonObject {
-            put("jsonrpc", "2.0")
-            put("id", id)
-            put("result", result)
-        })
-        sendText(frame, edge)
-    }
+    suspend fun respond(id: String, result: JsonElement) = send(buildJsonObject {
+        put("jsonrpc", "2.0")
+        put("id", id)
+        put("result", result)
+    })
 
     suspend fun close() = transport.close()
 
@@ -499,21 +475,7 @@ class JsonRpcClient(
 
     private suspend fun send(frame: JsonObject) = sendText(encode(frame))
 
-    private suspend fun sendText(text: String, edge: SendEdge? = null) {
-        sendMutex.withLock {
-            if (edge != null) {
-                // The lock may be had without waiting, which doesn't notice that the caller was cancelled.
-                currentCoroutineContext().ensureActive()
-                if (!edge.mayGo()) {
-                    edge.refused = true
-                    throw CancellationException("Not sent: no longer allowed where it would have gone out")
-                }
-            }
-            transport.send(text)
-        }
-        // Out of the lock: what the caller does here can't hold up the socket, and the frame is the socket's by now.
-        if (edge != null) edge.gone()
-    }
+    private suspend fun sendText(text: String) = sendMutex.withLock { transport.send(text) }
 
     /**
      * [frame] as it goes on the wire, or [RpcException] ([MESSAGE_TOO_LARGE]) before anything is sent when
