@@ -164,6 +164,25 @@ class ManualReplyConnectionTest {
     }
 
     @Test
+    fun aRequestRevokedWhileItsPromptWaitsForTheSocketIsNotSent() = runTest(timeout = 10.seconds) {
+        val (chat, gateway) = chat(canonical = false)
+        val letGo = holdTheSocket(gateway)
+        var dispatched = 0
+        var allowed = true
+        val owner = ChatSession.ManualReply(atDispatch = { dispatched++ }) { allowed }
+        val sending = async { chat.sendManual("Dim the lights", owner) }
+        runCurrent()
+        // Its capture is revoked while the prompt waits its turn; nothing ends the request itself.
+        allowed = false
+        letGo()
+        assertFailsWith<CancellationException> { sending.await() }
+        assertTrue(gateway.sent("prompt.submit").isEmpty(), "what the request may do is asked last where its prompt goes out")
+        assertEquals(0, dispatched)
+        assertFalse(chat.state.value.messages.any { it is ChatMessage.User && it.pending })
+        chat.takeManualFinal(owner)
+    }
+
+    @Test
     fun aSpokenAnswerEndedWhileItWaitsForTheSocketDoesNothingAtDispatch() = runTest(timeout = 10.seconds) {
         val (chat, gateway) = chat(canonical = false)
         var dispatched = 0
