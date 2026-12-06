@@ -479,6 +479,7 @@ class WatchLateRepliesTest {
             assertEquals(listOf(ReplyPhase.Failed), told.map { it.phase }, "a refused ask ends with its own reply, once: the watch waits on nothing else")
             assertEquals(1, told.single().seq, "newer than the watch's own first state of the ask")
             assertNotNull(told.single().error)
+            assertEquals(null, told.single().scope, "it ends the ask and names nothing the watch could adopt")
             assertEquals(0, s.transcriptionCount.value, "refused before speech transcription")
             assertEquals(0, s.gateway.sent("prompt.submit").size)
             assertEquals(null, s.relay.session.value)
@@ -522,12 +523,41 @@ class WatchLateRepliesTest {
             val told = s.outbox.replies().filter { it.askId != "review" }
             assertEquals(listOf("newer"), told.map { it.askId })
             assertEquals(ReplyPhase.Failed, told.single().phase)
+            assertEquals(null, told.single().chatId, "a refusal may not move the watch back to the chat it was asked in")
+            assertEquals(null, told.single().scope)
             assertEquals(1, s.transcriptionCount.value, "none of them reaches speech transcription")
             assertTrue(s.relay.session.value === active && active.state.value.running, "the active ask may not be replaced or interrupted")
             assertTrue(s.outbox.replies().none { it.askId == "review" && it.phase == ReplyPhase.Failed })
             s.completeTurn()
             s.relay.busy.first { !it }
             assertTrue(s.outbox.replies().any { it.askId == "review" && it.phase == ReplyPhase.Done && it.text == "Set." })
+        } finally { s.relay.close() }
+    }
+
+    @Test fun aFrameThatComesAgainAfterItsAskWasDispatchedIsNeverToldItFailed() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val ask = WatchAsk("review", scope = watchScope, audioType = "audio/wav", input = WatchInput(s.latest.phoneEpoch(watchNode), 1))
+            val frame = RecordedAsk.write(ask, byteArrayOf(1))
+            fun deliver() {
+                val (received, audio) = checkNotNull(RecordedAsk.read(frame))
+                s.relay.ask(watchNode, received, audio)
+            }
+            deliver()
+            waitForTurn(s)
+            check(s.gateway.sent("prompt.submit").size == 1) { "fixture: the ask was dispatched" }
+            // Its link retires and loses its clock; then another watch's ask takes the relay's turn.
+            s.relay.lateWatches(emptySet())
+            s.relay.ask("watch-2", WatchAsk("other", "hello", scope = watchScope))
+            runCurrent()
+            // The same frame again. Nothing shows this ask never ran, so nothing may be said of it: a refusal would
+            // settle on the watch a request the gateway may still be answering.
+            deliver()
+            runCurrent()
+            advanceTimeBy(1_000)
+            runCurrent()
+            assertTrue(s.outbox.replies().none { it.askId == "review" && (it.phase == ReplyPhase.Failed || it.phase == ReplyPhase.Done) },
+                "a repeated frame of a dispatched ask was given an end")
         } finally { s.relay.close() }
     }
 
