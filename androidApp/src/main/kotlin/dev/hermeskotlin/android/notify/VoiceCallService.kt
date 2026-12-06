@@ -80,6 +80,8 @@ class VoiceCallKeeper(private val context: Context) : VoiceKeepAlive {
     private var onAdmitted: (() -> Unit)? = null
     private var generation = 0L
     private var admittedGeneration = 0L
+    /** True while a hidden background Talk hold requires an exact generation-tagged start, never wildcard 0. */
+    private var requireExactGeneration = false
     private val _held = MutableStateFlow(false)
     /** A voice chat holds it. */
     private var wanted = false
@@ -115,30 +117,31 @@ class VoiceCallKeeper(private val context: Context) : VoiceKeepAlive {
     }
 
     override fun hold(onEnd: () -> Unit, onLost: () -> Unit): Boolean =
-        holdInternal(onEnd = onEnd, onLost = onLost, onAdmitted = {}, ownStart = false)
+        holdInternal(onEnd = onEnd, onLost = onLost, onAdmitted = {}, exactGeneration = false)
 
     override fun holdWithAdmission(
         onEnd: () -> Unit,
         onLost: () -> Unit,
         onAdmitted: () -> Unit,
-    ): Boolean = holdInternal(onEnd = onEnd, onLost = onLost, onAdmitted = onAdmitted, ownStart = true)
+    ): Boolean = holdInternal(onEnd = onEnd, onLost = onLost, onAdmitted = onAdmitted, exactGeneration = true)
 
     /**
-     * [ownStart]: a hold that waits for admission queues its own tagged start, which alone admits it. Any other hold
-     * takes the service already in the foreground or the start already on its way, and queues one only without them.
+     * [exactGeneration]: a hidden hold queues its own tagged start, which alone admits it. Any other hold takes the
+     * service already in the foreground or the start already on its way, and queues one only without them.
      */
     private fun holdInternal(
         onEnd: () -> Unit,
         onLost: () -> Unit,
         onAdmitted: () -> Unit,
-        ownStart: Boolean,
+        exactGeneration: Boolean,
     ): Boolean = try {
         val next = ++generation
         this.onEnd = onEnd
         this.onLost = onLost
         this.onAdmitted = onAdmitted
+        this.requireExactGeneration = exactGeneration
         wanted = true
-        if (ownStart || (foreground == null && pendingStart == 0L)) {
+        if (exactGeneration || (foreground == null && pendingStart == 0L)) {
             val intent = Intent(context, VoiceCallService::class.java).putExtra(VoiceCallService.EXTRA_GENERATION, next)
             ContextCompat.startForegroundService(context, intent)
             pendingStart = next
@@ -157,16 +160,19 @@ class VoiceCallKeeper(private val context: Context) : VoiceKeepAlive {
         // One still starting stops itself once it fulfills the foreground contract.
         if (foreground != null) {
             foreground = null
+            // A start still on its way goes with the service being stopped: the next hold queues its own.
+            pendingStart = 0L
             context.stopService(Intent(context, VoiceCallService::class.java))
         }
     }
 
     /**
-     * [service] is in the foreground for [startGeneration] (0 when started without a generation tag);
-     * false when the chat ended or was superseded meanwhile, so a stale start never admits a newer turn.
+     * [service] is in the foreground for [startGeneration] (0 when started without a generation tag for ordinary
+     * foreground holds); false when the chat ended, was superseded, or a hidden admission hold receives an untagged
+     * (`0L`) start so stale or untagged starts never admit a hidden turn.
      */
     internal fun started(service: VoiceCallService, startGeneration: Long = 0L): Boolean {
-        val matches = wanted && (startGeneration == 0L || startGeneration == generation || startGeneration == pendingStart)
+        val matches = matchesHold(startGeneration)
         if (startGeneration != 0L && startGeneration == pendingStart) pendingStart = 0L
         foreground = service.takeIf { wanted }
         if (!matches) return false
@@ -185,11 +191,11 @@ class VoiceCallKeeper(private val context: Context) : VoiceKeepAlive {
         if (foreground === service) dropHold()
     }
 
-    /** The service couldn't go into the foreground after all for [failedGeneration] (0 for current). */
+    /** The service couldn't go into the foreground for [failedGeneration]. Only ordinary holds accept 0. */
     internal fun lost(failedGeneration: Long = 0L) {
-        val awaited = failedGeneration != 0L && failedGeneration == pendingStart
-        if (awaited) pendingStart = 0L
-        if (failedGeneration != 0L && failedGeneration != generation && !awaited) return
+        val matches = matchesHold(failedGeneration)
+        if (failedGeneration != 0L && failedGeneration == pendingStart) pendingStart = 0L
+        if (!matches) return
         dropHold()
     }
 
@@ -198,6 +204,7 @@ class VoiceCallKeeper(private val context: Context) : VoiceKeepAlive {
         val lost = onLost
         generation++
         foreground = null
+        pendingStart = 0L
         forget()
         lost?.invoke()
     }
@@ -208,8 +215,15 @@ class VoiceCallKeeper(private val context: Context) : VoiceKeepAlive {
         if (end == null) release() else end()
     }
 
+    private fun matchesHold(tag: Long): Boolean = wanted && when {
+        // Its own start; or, for a hold that queued none, the start it found on its way.
+        tag > 0L -> tag == generation || (!requireExactGeneration && tag == pendingStart)
+        else -> tag == 0L && !requireExactGeneration
+    }
+
     private fun forget() {
         wanted = false
+        requireExactGeneration = false
         onEnd = null
         onLost = null
         onAdmitted = null
