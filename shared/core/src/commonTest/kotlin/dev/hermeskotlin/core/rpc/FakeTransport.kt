@@ -23,16 +23,8 @@ class FakeTransport(private val dead: Boolean = false) : RpcTransport {
         throw closeWith ?: TransportClosedException(null, "closed")
     }
 
-    /**
-     * Runs as each frame is being sent, before it counts as sent: suspending here keeps the frame, and the client's
-     * send lock, where they are.
-     */
-    var onSend: suspend (JsonObject) -> Unit = {}
-
     override suspend fun send(text: String) {
-        val frame = HermesJson.parseToJsonElement(text).jsonObject
-        onSend(frame)
-        sent.value = sent.value + frame
+        sent.value = sent.value + HermesJson.parseToJsonElement(text).jsonObject
     }
 
     override suspend fun close(code: Short, reason: String) {
