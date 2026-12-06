@@ -271,11 +271,13 @@ class WatchRelay(
                 ?: return notTaken(node, ask, neverTaken = latest.neverTookWatchAsk(node, input))
         } else null
         fun canTakeOver(): Boolean = dispatch == null || latest?.currentWatchAsk(dispatch, requireLink = true) == true
-        // Taken here, then dropped before its turn began: said, unless the watch has asked since (that ask's end settles it).
-        fun dropped(): ReplyUpdate? {
+        // Whether the watch still waits on this ask: it has asked nothing since (a later ask's own end settles it).
+        fun stillWaitedOn(): Boolean {
             val since = dispatch?.let { latest?.watchAskSince(node, it.order) }
-            return if (since == null || since == ask.id) notStarted(ask) else null
+            return since == null || since == ask.id
         }
+        // Taken here, then dropped before its turn began.
+        fun dropped(): ReplyUpdate? = if (stillWaitedOn()) notStarted(ask) else null
         val prefs = settings.settings.value
         val ticket = dispatch?.late
         val owner = ask.scope
@@ -312,7 +314,7 @@ class WatchRelay(
                 asking = true
                 turn = scope.launch {
                     try {
-                        answer(node, ask, recording, pending) {
+                        answer(node, ask, recording, pending, waitedOn = { stillWaitedOn() }) {
                             dispatch == null || latest?.currentWatchAsk(dispatch, requireLink = false) == true
                         }
                     } finally {
@@ -740,8 +742,7 @@ class WatchRelay(
     }
 
     private suspend fun answer(node: String, ask: WatchAsk, recording: ByteArray?, admission: WatchAdmission?,
-                               stillCurrent: () -> Boolean) {
-        if (!stillCurrent()) return
+                               waitedOn: () -> Boolean, stillCurrent: () -> Boolean) {
         var seq = 0
         var last = ReplyUpdate(ask.id, ReplyPhase.Sending, chatId = ask.chatId)
         suspend fun tell(update: ReplyUpdate): Boolean {
@@ -749,6 +750,12 @@ class WatchRelay(
             return outbox.sendSafely(node, WearPaths.REPLY, WearJson.encode(last))
         }
         suspend fun fail(message: String) { tell(last.copy(phase = ReplyPhase.Failed, error = message, activity = null)) }
+        // A newer input made it stale before anything of it went to the gateway: it ends here, on its own sequence and
+        // with no chat or scope, unless the watch has asked since ([waitedOn]). Past the send, nothing is given up so.
+        suspend fun abandoned() {
+            if (waitedOn()) tell(ReplyUpdate(ask.id, ReplyPhase.Failed, error = NOT_STARTED))
+        }
+        if (!stillCurrent()) return abandoned()
 
         val saved = gateways.current()
         if (saved == null || !auth.hasStoredSession(saved.gatewayUrl) || connection.state.value is ConnectionState.SessionExpired) {
@@ -785,13 +792,13 @@ class WatchRelay(
             }
         } else null
 
-        if (!stillCurrent()) return
+        if (!stillCurrent()) return abandoned()
         val storedId = if (botProfile == null) ask.chatId else try {
             if (withTimeoutOrNull(CONNECT_MS) { connection.state.first { it is ConnectionState.Connected } } == null) {
                 connection.retry()
                 return fail("Kyllene can't reach your gateway right now.")
             }
-            if (!stillCurrent()) return
+            if (!stillCurrent()) return abandoned()
             openBot(botProfile)
         } catch (e: CancellationException) {
             throw e
@@ -799,11 +806,11 @@ class WatchRelay(
             return fail(e.message ?: "Couldn't open the bot's conversation.")
         }
 
-        if (!stillCurrent()) return
+        if (!stillCurrent()) return abandoned()
         var text = ask.text.trim()
         if (recording != null) {
             tell(last.copy(phase = ReplyPhase.Transcribing))
-            if (!stillCurrent()) return
+            if (!stillCurrent()) return abandoned()
             val heard = when (val result = audio.transcribe(gateway, recording, ask.audioType ?: "audio/wav", profile)) {
                 is ApiResult.Success -> result.value.trim()
                 else -> return fail(result.errorMessage ?: "Couldn't write down what you said.")
@@ -812,7 +819,7 @@ class WatchRelay(
             text = heard
             last = last.copy(heard = heard)
         }
-        if (!stillCurrent()) return
+        if (!stillCurrent()) return abandoned()
         if (text.isEmpty()) return fail(NOTHING_HEARD)
 
         tell(last.copy(phase = ReplyPhase.Sending))
@@ -820,7 +827,7 @@ class WatchRelay(
             connection.retry()
             return fail("Kyllene can't reach your gateway right now.")
         }
-        if (!stillCurrent()) return
+        if (!stillCurrent()) return abandoned()
         val link = connection.state.value as? ConnectionState.Connected
         val session = sessionFor(gateway, profile, storedId)
         val recipient = if (watchOwner != null && admission != null && link === watchOwner.first) {
@@ -838,7 +845,7 @@ class WatchRelay(
         } else null
         // A chat picked on the watch loads its history first; sent before it, the reply would be found among the old.
         withTimeoutOrNull(CONNECT_MS) { session.state.first { it.historyLoaded } }
-        if (!stillCurrent()) return
+        if (!stillCurrent()) return abandoned()
         if (ask.backgroundWake && (calls.load() > 0 || phoneTurns.load() > 0 || session.state.value.running ||
                 gateways.current()?.gatewayUrl != gateway || !verifiedBackgroundScope(gateway, owner, ask.chatId, botProfile))) {
             return fail("The conversation is busy or has changed.")
