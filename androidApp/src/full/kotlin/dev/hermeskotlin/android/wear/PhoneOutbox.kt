@@ -4,6 +4,9 @@ import android.content.Context
 import com.google.android.gms.wearable.CapabilityClient
 import com.google.android.gms.wearable.Wearable
 import dev.hermeskotlin.wearlink.WearCapabilities
+import dev.hermeskotlin.wearlink.LateWatchReady
+import dev.hermeskotlin.wearlink.WearJson
+import dev.hermeskotlin.wearlink.WearPaths
 import dev.hermeskotlin.core.wear.WatchOutbox
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
@@ -18,6 +21,9 @@ class PhoneOutbox(context: Context) : WatchOutbox {
 
     override suspend fun watchReachable(node: String): Boolean =
         capabilities.getCapability(WearCapabilities.WATCH, CapabilityClient.FILTER_REACHABLE).await().nodes.any { it.id == node }
+
+    override suspend fun lateReplyReady(node: String, ready: LateWatchReady): Boolean =
+        messages.sendRequest(node, WearPaths.LATE_SPEECH_READY, WearJson.encode(ready)).await().contentEquals(byteArrayOf(1))
 
     override suspend fun send(node: String, path: String, data: ByteArray): Boolean {
         messages.sendMessage(node, path, data).await()

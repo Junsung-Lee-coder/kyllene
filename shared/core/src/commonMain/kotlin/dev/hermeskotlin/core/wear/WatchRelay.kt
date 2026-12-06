@@ -25,6 +25,7 @@ import dev.hermeskotlin.core.sessions.SessionsApi
 import dev.hermeskotlin.core.voice.AudioApi
 import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import dev.hermeskotlin.wearlink.LateWatchClip
+import dev.hermeskotlin.wearlink.LateWatchReady
 import dev.hermeskotlin.wearlink.WatchInput
 import dev.hermeskotlin.core.voice.hasWordsToSay
 import dev.hermeskotlin.core.voice.speakableText
@@ -90,6 +91,8 @@ interface WatchOutbox {
 
     /** Late speech requires a reachable Wear OS companion, not a guessed or remembered node. */
     suspend fun watchReachable(node: String): Boolean = false
+    /** A Watch without this optional RPC still receives the ordinary reply. */
+    suspend fun lateReplyReady(node: String, ready: LateWatchReady): Boolean = false
 }
 
 /**
@@ -179,10 +182,10 @@ class WatchRelay(
     private class WatchAdmission(val node: String, val askId: String, val scope: WatchScope, val revision: Long,
                                  val ticket: LatestVoiceReplies.Ticket) {
         val retired = AtomicBoolean(false)
-        val immediateReady = CompletableDeferred<Boolean>()
+        val immediateReady = CompletableDeferred<LateWatchReady?>()
         fun retire() {
             retired.store(true)
-            immediateReady.complete(false)
+            immediateReady.complete(null)
         }
     }
     private val pendingLate = AtomicReference<WatchAdmission?>(null)
@@ -292,7 +295,7 @@ class WatchRelay(
                             dispatch == null || latest?.currentWatchAsk(dispatch, requireLink = false) == true
                         }
                     } finally {
-                        pending?.immediateReady?.complete(false)
+                        if (pending?.immediateReady?.complete(null) == true) retireLateSpeech(node, ask.id)
                         pendingLate.compareAndSet(pending, null)
                         if (turnAskId == ask.id) {
                             asking = false
@@ -669,11 +672,11 @@ class WatchRelay(
         if (!stillCurrent()) return
         var seq = 0
         var last = ReplyUpdate(ask.id, ReplyPhase.Sending, chatId = ask.chatId)
-        suspend fun tell(update: ReplyUpdate) {
+        suspend fun tell(update: ReplyUpdate): Boolean {
             last = update.copy(seq = ++seq)
-            outbox.sendSafely(node, WearPaths.REPLY, WearJson.encode(last))
+            return outbox.sendSafely(node, WearPaths.REPLY, WearJson.encode(last))
         }
-        suspend fun fail(message: String) = tell(last.copy(phase = ReplyPhase.Failed, error = message, activity = null))
+        suspend fun fail(message: String) { tell(last.copy(phase = ReplyPhase.Failed, error = message, activity = null)) }
 
         val saved = gateways.current()
         if (saved == null || !auth.hasStoredSession(saved.gatewayUrl) || connection.state.value is ConnectionState.SessionExpired) {
@@ -750,7 +753,10 @@ class WatchRelay(
                 !onCall && _session.value === session && gateways.current()?.gatewayUrl == gateway &&
                     auth.hasStoredSession(gateway) && profiles.get(gateway) == browsing && connection.state.value === link && reachableWatch(node)
             }, stillEligible = { currentAdmission(admission) && connection.state.value === link }, onRetire = admission::retire,
-                immediateReady = { admission.immediateReady.await() }) { clip, bytes ->
+                immediateReady = {
+                    val done = admission.immediateReady.await()
+                    done != null && withTimeoutOrNull(LATE_ROUTE_MS) { safely { outbox.lateReplyReady(node, done) } } == true
+                }) { clip, bytes ->
                 val packed = clip.write(bytes)
                 packed.size <= LateWatchClip.MAX_BYTES && outbox.streamSafely(node, WearPaths.LATE_SPEECH, packed)
             }
@@ -762,62 +768,77 @@ class WatchRelay(
         if (ask.input == null) {
             if (reader != null) reader.otherInput() else inputTaken()
         }
-        if (!session.send(text)) return fail(session.state.value.error ?: "Couldn't send that.")
-        session.state.value.storedSessionId?.let(::holdChat)
-        if (reader != null && admission != null && recipient != null) {
-            // send creates the stored chat if needed; do not arm a provisional ID or a superseded ticket.
-            withTimeoutOrNull(LATE_ROUTE_MS) { reader.follow(session, gateway, profile, admission.ticket, recipient) }
-        }
-
-        // The reply as it streams, a few times a second at most: each update is a whole message to the watch.
-        // Its own job, joined, so its last tell can't race the final one below for the next seq.
-        val streaming = scope.launch {
-            session.state.map(::progressOf).distinctUntilChanged().conflate().collect { progress ->
-                tell(
-                    last.copy(
-                        phase = progress.phase,
-                        chatId = progress.chatId,
-                        title = progress.title,
-                        text = progress.text,
-                        activity = progress.activity,
-                        model = progress.model,
-                        contextPercent = progress.contextPercent,
-                    ),
-                )
-                delay(UPDATE_EVERY_MS)
-            }
-        }
+        val receipt = ChatSession.ManualReply()
+        val sent = CompletableDeferred<Boolean>()
         try {
-            withTimeoutOrNull(TURN_START_MS) { session.state.first { it.running } }
-            session.state.first { !it.running }
-        } finally {
-            withContext(NonCancellable) { streaming.cancelAndJoin() }
-        }
+            val accepted = session.sendWatch(text, receipt) {
+                if (reader != null && admission != null && recipient != null) {
+                    reader.followWatch(session, gateway, profile, admission.ticket, recipient, sent)
+                }
+            }
+            sent.complete(accepted)
+            if (!accepted) return fail(session.state.value.error ?: "Couldn't send that.")
+            session.state.value.storedSessionId?.let(::holdChat)
 
-        val state = session.state.value
-        state.storedSessionId?.let(::holdChat)
-        if (reader != null && admission != null && recipient != null && state.storedSessionId != null) {
-            withTimeoutOrNull(LATE_ROUTE_MS) { reader.follow(session, gateway, profile, admission.ticket, recipient) }
+            // The reply as it streams, a few times a second at most. Join before the final message owns the sequence.
+            val streaming = scope.launch {
+                session.state.map(::progressOf).distinctUntilChanged().conflate().collect { progress ->
+                    val progressOwner = receipt.settlement.value
+                    if (progressOwner == ChatSession.ManualReply.Settlement.Pending ||
+                        progressOwner == ChatSession.ManualReply.Settlement.Shared
+                    ) tell(last.copy(phase = progress.phase, chatId = progress.chatId, title = progress.title,
+                        text = progress.text, activity = progress.activity, model = progress.model,
+                        contextPercent = progress.contextPercent))
+                    delay(UPDATE_EVERY_MS)
+                }
+            }
+            val shared = receipt.settlement.value == ChatSession.ManualReply.Settlement.Shared
+            val terminal = try {
+                if (shared) {
+                    // Legacy/steering keeps the ordinary shared-turn behavior. A captured fast terminal needs no start wait.
+                    val early = if (!session.state.value.running) session.takeManualTerminal(receipt) else null
+                    early ?: run {
+                        withTimeoutOrNull(TURN_START_MS) { session.state.first { it.running } }
+                        session.state.first { !it.running }
+                        session.takeManualTerminal(receipt)
+                    }
+                } else {
+                    // An owned terminal survives an already-finished running transition (including completion before ACK).
+                    receipt.settlement.first { it != ChatSession.ManualReply.Settlement.Pending }
+                    session.takeManualTerminal(receipt)
+                }
+            } finally {
+                withContext(NonCancellable) { streaming.cancelAndJoin() }
+            }
+
+            val state = session.state.value
+            state.storedSessionId?.let(::holdChat)
+            val reply = if (shared) replyAfter(state) else null
+            val done = last.copy(chatId = state.storedSessionId ?: last.chatId, title = state.title, activity = null,
+                model = modelOf(state) ?: last.model, contextPercent = contextPercentOf(state) ?: last.contextPercent)
+            if (terminal?.failed == true || terminal == null && reply?.outcome == TurnOutcome.Error) {
+                tell(done.copy(phase = ReplyPhase.Failed, text = clipForWatch(reply?.text.orEmpty()),
+                    error = terminal?.error ?: reply?.error ?: "The turn failed."))
+                return
+            }
+            if (!shared && terminal == null) return fail("Couldn't confirm the reply.")
+            val replyText = terminal?.body ?: reply?.text.orEmpty()
+            // Only punctuation left ("?!", say) has no words to voice and makes no pieces: nothing to read, not "coming".
+            val interrupted = terminal?.interrupted ?: (reply?.outcome == TurnOutcome.Interrupted)
+            val spoken = if (ask.speak && !interrupted)
+                speakableText(replyText).takeIf(::hasWordsToSay).orEmpty() else ""
+            val sentDone = tell(done.copy(phase = ReplyPhase.Done, text = clipForWatch(replyText),
+                speech = if (spoken.isEmpty()) ReplySpeech.Off else ReplySpeech.Coming))
+            val immediateSent = if (spoken.isEmpty() || speak(node, ask.id, spoken, gateway, profile)) sentDone
+                else tell(last.copy(speech = ReplySpeech.Unavailable))
+            // Wait for the Watch to apply the latest Done (including a local fallback when needed) before late audio.
+            // Only the late reader waits on that acknowledgement, never the immediate turn.
+            val ready = done.chatId?.takeIf { immediateSent }?.let { LateWatchReady(ask.id, askScope, it, last.seq) }
+            if (ready != null) admission?.immediateReady?.complete(ready)
+        } finally {
+            sent.complete(false)
+            withContext(NonCancellable) { session.takeManualTerminal(receipt) }
         }
-        val reply = replyAfter(state)
-        val done = last.copy(
-            chatId = state.storedSessionId ?: last.chatId,
-            title = state.title,
-            activity = null,
-            model = modelOf(state) ?: last.model,
-            contextPercent = contextPercentOf(state) ?: last.contextPercent,
-        )
-        if (reply?.outcome == TurnOutcome.Error) {
-            return tell(done.copy(phase = ReplyPhase.Failed, text = clipForWatch(reply.text), error = reply.error ?: "The turn failed."))
-        }
-        val replyText = reply?.text.orEmpty()
-        // Only punctuation left ("?!", say) has no words to voice and makes no pieces: nothing to read, not "coming".
-        val spoken = if (ask.speak && reply?.outcome != TurnOutcome.Interrupted) speakableText(replyText).takeIf(::hasWordsToSay).orEmpty() else ""
-        tell(done.copy(phase = ReplyPhase.Done, text = clipForWatch(replyText), speech = if (spoken.isEmpty()) ReplySpeech.Off else ReplySpeech.Coming))
-        if (spoken.isNotEmpty() && !speak(node, ask.id, spoken, gateway, profile)) {
-            tell(last.copy(speech = ReplySpeech.Unavailable))
-        }
-        admission?.immediateReady?.complete(true)
     }
 
     private suspend fun reachableWatch(node: String): Boolean =

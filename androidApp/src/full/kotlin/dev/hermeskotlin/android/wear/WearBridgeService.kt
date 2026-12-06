@@ -56,7 +56,7 @@ class WearBridgeService : WearableListenerService() {
 
     override fun onMessageReceived(event: MessageEvent) {
         val node = event.sourceNodeId
-        ringer.heardFrom(node)
+        ringer.heardFrom(node, status = event.path == WearPaths.STATUS)
         when (event.path) {
             WearPaths.ASK, WearPaths.BOT_ASK -> WearJson.decode<WatchAsk>(event.data)?.let {
                 if (event.path == WearPaths.BOT_ASK && it.botProfile.isNullOrBlank()) return

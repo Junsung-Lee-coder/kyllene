@@ -16,6 +16,10 @@ import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -274,22 +278,11 @@ class LatestVoiceReplies(
      * Told again once a new chat has its stored session; a request that isn't the latest any more changes nothing.
      */
     suspend fun follow(chat: ChatSession, gateway: GatewayUrl, profile: String?, ticket: Ticket) {
-        follow(chat, gateway, profile, ticket, watch = null)
-    }
-
-    internal suspend fun follow(chat: ChatSession, gateway: GatewayUrl, profile: String?, ticket: Ticket, watch: WatchTarget?) {
         val storedId = chat.state.value.storedSessionId ?: return
-        if (!enabled() || !isLatest(ticket) || watch?.valid() == false) return
+        if (!enabled() || !isLatest(ticket)) return
         val current = slot.value
         if (current != null && current.chat === chat && current.ticket === ticket) return
-        val entry = Armed(chat, gateway, profile, ticket, watch?.account ?: accountOf(gateway), watch, storedId)
-        if (watch != null) {
-            if (watchAccountOf(gateway) != watch.account || !watch.current()) {
-                watch.retire()
-                return
-            }
-            if (!watch.armOnce()) return
-        }
+        val entry = Armed(chat, gateway, profile, ticket, accountOf(gateway), null, storedId)
         if (!isLatest(ticket) || !slot.compareAndSet(current, entry)) return
         // Text taken meanwhile: it's off again.
         if (!mayStart(entry)) {
@@ -311,6 +304,59 @@ class LatestVoiceReplies(
             }
         }
         if (slot.value !== entry) entry.listen?.cancel()
+    }
+
+    /**
+     * Observe at the real prompt dispatch, not after the no-replay stream has already emitted.
+     * Pending finals are transient and bounded; they neither arm the slot nor mark a final told before authorization.
+     */
+    internal fun followWatch(chat: ChatSession, gateway: GatewayUrl, profile: String?, ticket: Ticket,
+                             watch: WatchTarget, submitted: Deferred<Boolean>) {
+        if (!enabled() || !isLatest(ticket) || !watch.valid()) return
+        appScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val finals = Channel<ChatSession.LaterTurn.Final>(PENDING_WATCH_FINALS)
+            val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+                chat.laterTurns.collect { turn ->
+                    if (!isLatest(ticket) || turn is ChatSession.LaterTurn.OtherInput ||
+                        turn is ChatSession.LaterTurn.Final &&
+                        (turn.body.length > WATCH_FINAL_CHARS || !finals.trySend(turn).isSuccess)
+                    ) {
+                        // Never drain retained results over newer, unknown, or lost input.
+                        watch.retire()
+                        retireWatch { it === watch }
+                        finals.cancel()
+                    }
+                }
+            }
+            var installed: Armed? = null
+            try {
+                if (!submitted.await() || !enabled() || !isLatest(ticket) || !watch.valid()) return@launch
+                val storedId = chat.state.value.storedSessionId ?: return@launch
+                val authorized = withTimeoutOrNull(WATCH_ACCOUNT_MS) {
+                    watchAccountOf(gateway) == watch.account && watch.current()
+                } == true
+                val current = slot.value
+                if (!authorized || current != null && current.ticket.order >= ticket.order ||
+                    !enabled() || !isLatest(ticket) || !watch.armOnce()) return@launch
+                val entry = Armed(chat, gateway, profile, ticket, watch.account, watch, storedId)
+                entry.listen = currentCoroutineContext().job
+                if (!slot.compareAndSet(current, entry)) return@launch
+                installed = entry
+                current?.let(::unlisten)
+                if (!mayStart(entry)) return@launch
+                for (turn in finals) {
+                    if (!mayStart(entry)) break
+                    if (tellOnce(entry, turn.identity)) {
+                        appScope.launch { onOutcome(reading.withLock { read(entry, turn.body) }) }
+                    }
+                }
+            } finally {
+                watch.retire()
+                collector.cancel()
+                finals.cancel()
+                installed?.takeIf { slot.value === it }?.let(::off)
+            }
+        }
     }
 
     private fun off(entry: Armed) {
@@ -444,5 +490,7 @@ class LatestVoiceReplies(
         private const val CLIP_CHARS = 400
         private const val TOLD_KEPT = 64
         private const val WATCH_ACCOUNT_MS = 2_500L
+        private const val PENDING_WATCH_FINALS = 16
+        private const val WATCH_FINAL_CHARS = 64_000
     }
 }

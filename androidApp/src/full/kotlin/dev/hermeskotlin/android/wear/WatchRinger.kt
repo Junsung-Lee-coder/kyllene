@@ -18,9 +18,11 @@ import dev.hermeskotlin.wearlink.WearJson
 import dev.hermeskotlin.wearlink.WearPaths
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -38,7 +40,21 @@ class WatchRinger(
 ) : ChatNotifications.AlsoRings {
 
     private val capabilities = Wearable.getCapabilityClient(context)
+    private val nodes = Wearable.getNodeClient(context)
     private val prefs = context.getSharedPreferences("watch_ringer", Context.MODE_PRIVATE)
+    private val discovery = WatchDiscovery(
+        scope,
+        listen = { changed ->
+            capabilities.addListener({ info -> changed(info.nodes.mapTo(HashSet()) { it.id }) }, WearCapabilities.WATCH)
+        },
+        discover = {
+            capabilities.getCapability(WearCapabilities.WATCH, CapabilityClient.FILTER_REACHABLE).await()
+                .nodes.mapTo(HashSet()) { it.id }
+        },
+        connected = { nodes.connectedNodes.await().mapTo(HashSet()) { it.id } },
+        advertised = ::found,
+        confirmed = relay::lateWatches,
+    )
 
     /** The watches advertising Herald. Its capability can take minutes to reach the phone, or not come at all. */
     @Volatile
@@ -60,30 +76,20 @@ class WatchRinger(
     private val phoneCallShown: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     fun start() {
-        capabilities.addListener({ info -> found(info.nodes.mapTo(HashSet()) { it.id }) }, WearCapabilities.WATCH)
-        scope.launch {
-            val nodes = try {
-                capabilities.getCapability(WearCapabilities.WATCH, CapabilityClient.FILTER_REACHABLE).await().nodes
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                emptySet()
-            }
-            found(nodes.mapTo(HashSet()) { it.id })
-        }
+        discovery.start()
         if (heard.isNotEmpty()) relay.checkLiveVoice()
     }
 
     private fun found(nodes: Set<String>) {
         advertised = nodes
-        relay.lateWatches(nodes)
         // Known ahead, since a ring decides at once whether the watch can take it.
         if (nodes.isNotEmpty()) relay.checkLiveVoice()
     }
 
     /** Herald on watch [node] sent something: it can ring there. */
     @Synchronized
-    fun heardFrom(node: String) {
+    fun heardFrom(node: String, status: Boolean) {
+        if (status) discovery.statusFrom(node)
         if (node in heard) return
         heard = (heard + node).toList().takeLast(MAX_WATCHES).toSet()
         prefs.edit { putStringSet(HEARD, heard) }
@@ -158,5 +164,66 @@ class WatchRinger(
 
         /** How long a watch has to say it rings: a message each way takes well under a second when it's in reach. */
         const val RING_ON_MS = 4_000L
+    }
+}
+
+/** Capability discovery is for ringing; only a successful node snapshot can retire an ordinary STATUS link. */
+internal class WatchDiscovery(
+    private val scope: CoroutineScope,
+    private val listen: ((Set<String>) -> Unit) -> Unit,
+    private val discover: suspend () -> Set<String>,
+    private val connected: suspend () -> Set<String>,
+    private val advertised: (Set<String>) -> Unit,
+    private val confirmed: (Set<String>) -> Unit,
+) {
+    private val lock = Any()
+    private val refresh = Channel<Unit>(Channel.CONFLATED)
+    private var capabilityPushSeen = false
+    private var statusDuringSample: MutableSet<String>? = null
+
+    fun start() {
+        listen { nodes ->
+            synchronized(lock) {
+                capabilityPushSeen = true
+                advertised(nodes)
+            }
+            // Capability changes are a reason to check connectivity, not evidence of a disconnection.
+            refresh.trySend(Unit)
+        }
+        refresh.trySend(Unit)
+        scope.launch { for (sample in refresh) reconcileNodes() }
+        scope.launch {
+            val nodes = snapshot(discover) ?: return@launch
+            synchronized(lock) { if (!capabilityPushSeen) advertised(nodes) }
+        }
+    }
+
+    fun statusFrom(node: String) {
+        synchronized(lock) { statusDuringSample?.add(node) }
+    }
+
+    private suspend fun reconcileNodes() {
+        val statusNodes = mutableSetOf<String>()
+        synchronized(lock) { statusDuringSample = statusNodes }
+        try {
+            val nodes = withTimeoutOrNull(NODE_SAMPLE_MS) { snapshot(connected) } ?: return
+            // A STATUS can advertise a link while this query is in flight. Its sender is positive evidence
+            // newer than the beginning of the sample; don't prune its link with this possibly older snapshot.
+            synchronized(lock) { confirmed(nodes + statusNodes) }
+        } finally {
+            synchronized(lock) { statusDuringSample = null }
+        }
+    }
+
+    private suspend fun snapshot(query: suspend () -> Set<String>): Set<String>? = try {
+        query()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    private companion object {
+        const val NODE_SAMPLE_MS = 4_000L
     }
 }

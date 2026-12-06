@@ -8,6 +8,7 @@ import dev.hermeskotlin.core.auth.VerifiedAccounts
 import dev.hermeskotlin.core.bots.BotChats
 import dev.hermeskotlin.core.bots.BotsApi
 import dev.hermeskotlin.core.chat.ChatHost
+import dev.hermeskotlin.core.chat.ChatMessage
 import dev.hermeskotlin.core.chat.ChatSession
 import dev.hermeskotlin.core.connection.ConnectionState
 import dev.hermeskotlin.core.gateway.GatewayRepository
@@ -24,6 +25,7 @@ import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import dev.hermeskotlin.core.voice.SpeechPlayer
 import dev.hermeskotlin.core.voice.SpokenAudio
 import dev.hermeskotlin.wearlink.LateWatchClip
+import dev.hermeskotlin.wearlink.LateWatchReady
 import dev.hermeskotlin.wearlink.PhoneStatus
 import dev.hermeskotlin.wearlink.RecordedAsk
 import dev.hermeskotlin.wearlink.WatchInput
@@ -78,6 +80,14 @@ class WatchLateRepliesTest {
             return true
         }
 
+        var readyAck: CompletableDeferred<Boolean>? = null
+        val readyRequest = CompletableDeferred<LateWatchReady>()
+        override suspend fun lateReplyReady(node: String, ready: LateWatchReady): Boolean {
+            if (node != "watch-1") return false
+            readyRequest.complete(ready)
+            return readyAck?.await() ?: true
+        }
+
         var reachable = true
         override suspend fun watchReachable(node: String): Boolean = reachable && node == "watch-1"
 
@@ -110,6 +120,8 @@ class WatchLateRepliesTest {
         val transcribe: CompletableDeferred<Unit>?,
         val immediateEntered: CompletableDeferred<Unit>,
         val finishImmediateTts: CompletableDeferred<Unit>?,
+        val freshAuthEntered: CompletableDeferred<Unit>,
+        val finishFreshAuth: CompletableDeferred<Unit>?,
         val setHistory: (String) -> Unit,
     )
 
@@ -131,7 +143,8 @@ class WatchLateRepliesTest {
     }
 
     private suspend fun TestScope.rig(readBackground: Boolean = true, holdLater: Boolean = false, holdPhone: Boolean = false, holdTranscribe: Boolean = false,
-                                      holdImmediateTts: Boolean = false, fallback: Boolean = false, cold: Boolean = false): Rig {
+                                      holdImmediateTts: Boolean = false, fallback: Boolean = false, cold: Boolean = false,
+                                      holdFreshAuth: Boolean = false): Rig {
         val store = InMemoryKeyValueStore()
         var history = rows()
         val speakBodies = MutableStateFlow<List<String>>(emptyList())
@@ -147,6 +160,9 @@ class WatchLateRepliesTest {
         val transcribe = if (holdTranscribe) CompletableDeferred<Unit>() else null
         val immediateEntered = CompletableDeferred<Unit>()
         val finishImmediateTts = if (holdImmediateTts) CompletableDeferred<Unit>() else null
+        val freshAuthEntered = CompletableDeferred<Unit>()
+        val finishFreshAuth = if (holdFreshAuth) CompletableDeferred<Unit>() else null
+        var accountChecks = 0
         val gateway = FakeGateway(backgroundScope, reconnects = true).apply {
             ready = { """{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}""" }
             answer = { call ->
@@ -159,7 +175,14 @@ class WatchLateRepliesTest {
             }
             http = { request ->
                 when (request.url.encodedPath) {
-                    "/api/auth/me" -> json("""{"user_id":${account.value?.let(::JsonPrimitive)},"provider":"github"}""")
+                    "/api/auth/me" -> {
+                        // The first request binds the account at ingress; park the refresh after the prompt is sent.
+                        if (++accountChecks == 2 && holdFreshAuth) {
+                            freshAuthEntered.complete(Unit)
+                            finishFreshAuth!!.await()
+                        }
+                        json("""{"user_id":${account.value?.let(::JsonPrimitive)},"provider":"github"}""")
+                    }
                     "/api/audio/transcribe" -> {
                         transcriptionCount.update { it + 1 }
                         transcriptionEntered.complete(Unit)
@@ -232,7 +255,8 @@ class WatchLateRepliesTest {
         )
         return Rig(relay, gateway, outbox, speakBodies, latest, phonePlays, account, laterSynthesisGate,
             laterSynthesisEntered, phoneAtStart, phoneReady, phoneFinished, settings,
-            transcriptionEntered, transcriptionCount, transcribe, immediateEntered, finishImmediateTts) { history = it }
+            transcriptionEntered, transcriptionCount, transcribe, immediateEntered, finishImmediateTts,
+            freshAuthEntered, finishFreshAuth) { history = it }
     }
 
     /** Completes the originating watch ask on a brand-new chat (`stored-1`) and verifies its immediate reply. */
@@ -490,6 +514,113 @@ class WatchLateRepliesTest {
 
     @Test fun slowImmediateClipIsOfferedBeforeItsLateResult() = runTest(timeout = 10.seconds) { immediateGoesFirst(false) }
     @Test fun slowImmediateFallbackIsAnnouncedBeforeItsLateResult() = runTest(timeout = 10.seconds) { immediateGoesFirst(true) }
+
+    @Test fun connectedButUnadvertisedNumberedWatchStillGetsItsOrdinaryReply() = runTest(timeout = 10.seconds) {
+        val s = rig(readBackground = false)
+        s.outbox.reachable = false // optional late capability, not ordinary connectivity
+        try {
+            val epoch = s.refreshedPhoneEpoch()
+            s.relay.lateWatches(setOf(watchNode)) // confirmed connected node snapshot
+            askAndFinishImmediate(s, "connected", byteArrayOf(1), epoch = epoch)
+            assertEquals(1, s.transcriptionCount.value)
+            assertEquals(1, s.gateway.sent("prompt.submit").size)
+            assertEquals(null, s.latest.armedChat)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun sendingDoneDoesNotPermitAnIndependentChannelUntilTheWatchAdoptsIt() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        val ack = CompletableDeferred<Boolean>()
+        s.outbox.readyAck = ack
+        try {
+            val session = askAndFinishImmediate(s, "delayed-done", byteArrayOf(1))
+            val done = s.outbox.replies().last { it.phase == ReplyPhase.Done }
+            deliverWake(s, session, "15 minutes have passed.")
+            assertEquals(LateWatchReady(done.askId, watchScope, "stored-1", done.seq), s.outbox.readyRequest.await())
+            assertFalse(s.outbox.streams.value.any { it.path == WearPaths.LATE_SPEECH })
+            ack.complete(true)
+            assertEquals("delayed-done", s.offered().askId)
+            assertEquals(1, s.outbox.streams.value.count { it.path == WearPaths.LATE_SPEECH })
+        } finally { s.relay.close() }
+    }
+
+    @Test fun anOlderWatchWithoutTheReadyAckStillGetsItsOrdinaryReply() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        s.outbox.readyAck = CompletableDeferred()
+        try {
+            val session = askAndFinishImmediate(s, "older-watch", byteArrayOf(1))
+            deliverWake(s, session, "15 minutes have passed.")
+            assertEquals("older-watch", s.outbox.readyRequest.await().askId)
+            advanceTimeBy(3_000)
+            runCurrent()
+            assertEquals(listOf("Set."), s.speakBodies.value)
+            assertEquals(listOf(WearPaths.speechPath("older-watch", 0, 1, "audio/mpeg")), s.outbox.streams.value.map { it.path })
+            assertEquals(0, s.phonePlays.value)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun theOwnedTerminalBeforeSubmitAckNeedsNoSecondRunningTransition() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        val prompt = CompletableDeferred<FakeGateway.Call>()
+        val normal = s.gateway.answer
+        s.gateway.answer = { call ->
+            if (call.method == "prompt.submit") {
+                prompt.complete(call)
+                null
+            } else normal(call)
+        }
+        try {
+            s.beginRecorded()
+            val submit = prompt.await()
+            val chat = s.relay.session.filterNotNull().first()
+            s.setHistory(rows(prompt6, ack7))
+            s.completeTurn()
+            chat.state.first { state -> !state.running && state.messages.any { it is ChatMessage.Assistant && it.text == "Set." } }
+            assertTrue(s.outbox.replies().none { it.phase == ReplyPhase.Done })
+            submit.socket.push(submit.reply("""{"admission_id":"own","status":"queued","authority_epoch":1}"""))
+            runCurrent()
+            assertEquals("Set.", s.outbox.replies().last { it.phase == ReplyPhase.Done }.text)
+            assertEquals(listOf(WearPaths.speechPath("review", 0, 1, "audio/mpeg")), s.outbox.streams.value.map { it.path })
+        } finally { s.relay.close() }
+    }
+
+    @Test fun immediateAndLateFinalsCanArriveDuringTheFreshAccountCheck() = runTest(timeout = 10.seconds) {
+        finalsDuringFreshAccountCheck(keepAccount = true)
+    }
+
+    @Test fun bufferedFinalCannotSpeakWhenTheFreshAccountCheckRefusesIt() = runTest(timeout = 10.seconds) {
+        finalsDuringFreshAccountCheck(keepAccount = false)
+    }
+
+    private suspend fun TestScope.finalsDuringFreshAccountCheck(keepAccount: Boolean) {
+        val s = rig(holdFreshAuth = true)
+        val result = "15 minutes have passed."
+        try {
+            s.beginRecorded()
+            val chat = waitForTurn(s)
+            s.freshAuthEntered.await()
+            s.completeTurn()
+            deliverWake(s, chat, result)
+            val immediatePath = WearPaths.speechPath("review", 0, 1, "audio/mpeg")
+            val auth = checkNotNull(s.finishFreshAuth)
+            assertFalse(auth.isCompleted)
+            assertEquals(listOf(immediatePath), s.outbox.streams.value.map { it.path },
+                "the immediate reply must finish even while fresh late authority is suspended")
+            assertEquals("Set.", s.outbox.replies().last { it.phase == ReplyPhase.Done }.text)
+            assertEquals(listOf("Set."), s.speakBodies.value, "buffered delivery is not permission to synthesize")
+            if (!keepAccount) s.account.value = "other"
+            auth.complete(Unit)
+            runCurrent()
+            if (keepAccount) {
+                assertEquals("review", s.offered().askId)
+                assertEquals(listOf("Set.", result), s.speakBodies.value)
+            } else {
+                assertEquals(null, s.latest.armedChat)
+                assertEquals(listOf("Set."), s.speakBodies.value)
+                assertEquals(listOf(immediatePath), s.outbox.streams.value.map { it.path })
+            }
+        } finally { s.relay.close() }
+    }
 
     /** Pushes a live autonomous wake final and waits for [session] to publish it on [ChatSession.laterTurns]. */
     private suspend fun TestScope.deliverWake(rig: Rig, session: ChatSession, body: String) {

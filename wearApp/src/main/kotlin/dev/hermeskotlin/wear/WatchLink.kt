@@ -17,6 +17,7 @@ import dev.hermeskotlin.wearlink.ChatList
 import dev.hermeskotlin.wearlink.ChatListRequest
 import dev.hermeskotlin.wearlink.HistoryRequest
 import dev.hermeskotlin.wearlink.LateWatchClip
+import dev.hermeskotlin.wearlink.LateWatchReady
 import dev.hermeskotlin.wearlink.WatchInput
 import dev.hermeskotlin.wearlink.HistoryPage
 import dev.hermeskotlin.wearlink.HistoryPager
@@ -50,6 +51,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -262,6 +264,8 @@ class WatchLink(
     private var profileSync = false
     private var lateEpoch: String? = null
     private var lateOrigin: LateWatchOrigin? = null
+    // The turn flow moves before chat adoption and immediate-audio reservation; it is not a Done acknowledgement.
+    private val adoptedLateDone = MutableStateFlow<LateWatchReady?>(null)
     private var capture: Long? = null
     private var inputOrder = 0L
 
@@ -792,7 +796,7 @@ class WatchLink(
                     defaultRequest?.takeIf { it.first == target.requestId }?.second?.complete(target)
                 }
                 WearPaths.HISTORY -> WearJson.decode<HistoryPage>(data)?.let(::receiveHistory)
-                WearPaths.REPLY -> WearJson.decode<ReplyUpdate>(data)?.let(::onReply)
+                WearPaths.REPLY -> WearJson.decode<ReplyUpdate>(data)?.let { onReply(it, sourceNode) }
                 WearPaths.CHATS -> WearJson.decode<ChatList>(data)?.let {
                     if (!profileChecked) return@let
                     if (profileSync) {
@@ -848,6 +852,25 @@ class WatchLink(
         }
     }
 
+    /**
+     * MessageClient delivery alone is not proof that Done has been adopted. This bounded request can overtake it;
+     * no audio is held here and the ordinary reply proceeds independently. This is not a grant to start playback.
+     */
+    internal suspend fun onLateSpeechReady(data: ByteArray, sourceNode: String): Boolean = withContext(main) {
+        if (data.size > 4096) return@withContext false
+        val ready = WearJson.decode<LateWatchReady>(data) ?: return@withContext false
+        val origin = lateOrigin ?: return@withContext false
+        fun eligible(): Boolean = lateOrigin === origin && phoneNode == sourceNode && origin.node == sourceNode &&
+            origin.askId == ready.askId && origin.scope == ready.scope && profileChecked && lateEpoch != null &&
+            capture == null && _call.value?.active != true && store.speak.value
+        if (!eligible() || ready.chatId.isBlank() || ready.doneSeq <= 0) return@withContext false
+        val adopted = withTimeoutOrNull(LATE_READY_MS) {
+            adoptedLateDone.first { done -> !eligible() || done != null && done.askId == ready.askId && done.doneSeq >= ready.doneSeq }
+        }
+        adopted == ready && eligible() && origin.adopted(sourceNode, phoneNode, ready.askId, ready.scope, ready.chatId,
+            store.chat.value, _turn.value) && _turn.value?.update?.seq == ready.doneSeq
+    }
+
     /** This does not update a turn, change its selected chat or invoke local TTS on refusal. */
     internal fun onLateSpeech(bytes: ByteArray, sourceNode: String) {
         val (clip, audio) = LateWatchClip.read(bytes) ?: return
@@ -878,7 +901,7 @@ class WatchLink(
         }
     }
 
-    private fun onReply(update: ReplyUpdate) {
+    private fun onReply(update: ReplyUpdate, sourceNode: String?) {
         var taken = false
         _turn.update { now ->
             taken = false
@@ -902,6 +925,12 @@ class WatchLink(
                     speech.say(update.askId, spokenText(update.text))
                 } else speech.noImmediate(update.askId)
             }
+            val origin = lateOrigin
+            val chatId = update.chatId
+            val owner = update.scope
+            if (sourceNode != null && chatId != null && owner != null &&
+                origin?.adopted(sourceNode, phoneNode, update.askId, owner, chatId, store.chat.value, _turn.value) == true
+            ) adoptedLateDone.value = LateWatchReady(update.askId, owner, chatId, update.seq)
             if (update.text.isNotBlank()) {
                 store.lastReply = update.text
                 TileService.getUpdater(context).requestUpdate(AskTileService::class.java)
@@ -985,6 +1014,7 @@ class WatchLink(
         /** Kyllene on the phone didn't answer, for a screen to say. */
         val NO_HERALD = WatchLine.Res(R.string.wear_phone_no_app)
         private const val ANSWER_WITHIN_MS = 30_000L
+        private const val LATE_READY_MS = 2_000L
         private const val CALL_POLL_MS = 100L
         private const val EVENT_GATHER_MS = 120L
 

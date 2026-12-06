@@ -7,6 +7,8 @@ import android.media.MediaPlayer
 import android.speech.tts.TextToSpeech
 import android.os.Looper
 import dev.hermeskotlin.wearlink.LateWatchClip
+import dev.hermeskotlin.wearlink.LateWatchReady
+import kotlinx.coroutines.async
 import dev.hermeskotlin.wearlink.ReplyPhase
 import dev.hermeskotlin.wearlink.ReplySpeech
 import dev.hermeskotlin.wearlink.WearJson
@@ -109,6 +111,38 @@ class WatchLateSpeechTest {
         onMessage(WearPaths.REPLY, WearJson.encode(ReplyUpdate("ask", ReplyPhase.Done, chatId = "chat",
             scope = WatchScope("https://gateway.example", "personal"), seq = seq, speech = state, text = text)))
         shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun readyRequestOvertakesDoneButOnlyAdoptedDoneReleasesTheLateChannel() {
+        val link = replyReceiver()
+        val owner = WatchScope("https://gateway.example", "personal")
+        ReflectionHelpers.setField(link, "phoneNode", "phone")
+        ReflectionHelpers.setField(link, "profileChecked", true)
+        ReflectionHelpers.setField(link, "lateEpoch", "process:0:link")
+        ReflectionHelpers.setField(link, "lateOrigin", LateWatchOrigin("phone", "ask", owner, assertNotNull(player.lateRoute())))
+        val ready = LateWatchReady("ask", owner, "adopted", 2)
+        val bytes = LateWatchClip("ask", owner, "adopted", 7, 0, 1, "audio/wav").write(ByteArray(64))
+        val accepted = scope.async { link.onLateSpeechReady(WearJson.encode(ready), "phone") }
+        val wrongPhone = scope.async { link.onLateSpeechReady(WearJson.encode(ready), "other") }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(wrongPhone.isCompleted && !wrongPhone.getCompleted())
+        assertFalse(accepted.isCompleted)
+        link.onLateSpeech(bytes, "phone") // No audio is retained before the accepted Done.
+        link.onMessage(WearPaths.REPLY, WearJson.encode(ReplyUpdate("old", ReplyPhase.Done, chatId = "adopted",
+            scope = owner, seq = 2)), "phone")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(accepted.isCompleted)
+        assertTrue(clips.isEmpty())
+        link.onMessage(WearPaths.REPLY, WearJson.encode(ReplyUpdate("ask", ReplyPhase.Done, chatId = "adopted",
+            scope = owner, seq = 2)), "phone")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(accepted.isCompleted && accepted.getCompleted())
+        assertTrue(clips.isEmpty(), "the earlier unadmitted channel was not retained")
+        link.onLateSpeech(bytes, "phone")
+        link.onLateSpeech(bytes, "phone")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(ShadowMediaPlayer.State.PREPARING, clips.single().state)
     }
 
     @Test fun aRetiredRecognitionCannotAdvanceTheNextInputOrdinal() {

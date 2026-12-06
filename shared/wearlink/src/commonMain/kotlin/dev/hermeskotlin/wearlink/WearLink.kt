@@ -81,6 +81,8 @@ object WearPaths {
     /** Separate from immediate replies: old watches do not open this channel. */
     const val LATE_SPEECH = "/herald/late-speech"
     const val LATE_SPEECH_START = "/herald/late-speech/start"
+    /** Phone → watch RPC: did the intended receiver apply this exact Done before a separate channel is opened? */
+    const val LATE_SPEECH_READY = "/herald/late-speech/ready"
     const val TEXT_INPUT = "/herald/text-input"
 
     /**
@@ -182,6 +184,10 @@ object RecordedAsk {
         return unpackAudio<WatchAsk>(bytes)
     }
 }
+
+/** The Done message identifying a late reply's origin on the receiver. No text or audio is carried here. */
+@Serializable
+data class LateWatchReady(val askId: String, val scope: WatchScope, val chatId: String, val doneSeq: Int)
 
 /** A clip of a later result, not an ordinary reply. The originating ask and stored conversation must still match. */
 @Serializable

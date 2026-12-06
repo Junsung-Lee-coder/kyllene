@@ -256,7 +256,7 @@ class ChatSession(
         var overflow = false
     }
 
-    internal data class ManualTerminal(val body: String?, val failed: Boolean, val error: String?)
+    internal data class ManualTerminal(val body: String?, val failed: Boolean, val error: String?, val interrupted: Boolean = false)
 
     // Only mutated under streamMutex with event delivery. Connection changes can skip the lock when unarmed.
     @kotlin.concurrent.Volatile private var manualSpeech: ManualSpeech? = null
@@ -385,6 +385,11 @@ class ChatSession(
     /** The same submit, with a transient speech receipt for this Manual Talk request. */
     suspend fun sendManual(text: String, owner: ManualReply): Boolean =
         submitPrompt(text, emptyList(), null, false, null, emptyList(), manualReply = owner) == SendOutcome.Sent
+
+    /** Watch Talk uses the same one-turn receipt; attach its live-only observer exactly at prompt dispatch. */
+    internal suspend fun sendWatch(text: String, owner: ManualReply, beforeSubmit: () -> Unit): Boolean =
+        submitPrompt(text, emptyList(), null, false, null, emptyList(), manualReply = owner,
+            beforeWatchSubmit = beforeSubmit) == SendOutcome.Sent
 
     fun usesCanonicalControls(): Boolean = (connectedClient() ?: attachedClient)?.sessionAuthority == true
 
@@ -525,6 +530,7 @@ class ChatSession(
         resentImages: List<Pair<StagedImage, ShownAttachment>> = emptyList(),
         keepRejected: Boolean = false,
         manualReply: ManualReply? = null,
+        beforeWatchSubmit: (() -> Unit)? = null,
     ): SendOutcome {
         val trimmed = text.trim()
         if (trimmed.isEmpty() && attachments.isEmpty() && resent.isEmpty() && resentImages.isEmpty()) return SendOutcome.NotSent
@@ -606,6 +612,7 @@ class ChatSession(
                     ManualReply.Settlement.Pending
                 } else ManualReply.Settlement.Uncertain
             }
+            beforeWatchSubmit?.invoke()
             submitted = true
             val result = client.request(
                 "prompt.submit",
@@ -677,6 +684,10 @@ class ChatSession(
                     ownTurnsPending = (ownTurnsPending - 1).coerceAtLeast(0)
                 }
                 showReceipt(acknowledgeManual(manualReply, result))
+                // A correction folds into the running reply rather than owning a new one.
+                if (beforeWatchSubmit != null && status in CORRECTION_STATUSES) {
+                    manualReply.progress.value = ManualReply.Settlement.Shared
+                }
             }
             SendOutcome.Sent
         } catch (e: CancellationException) {
@@ -3516,7 +3527,7 @@ class ChatSession(
         if (!capture.canonical && foreignTurn) return
         val success = !queuedSettlement && (status == null || status is JsonNull || payload.string("status") == "complete")
         val body = payload.string("text")?.takeIf { success && it.isNotBlank() && !TranscriptRows.isSilence(it) }
-        val terminal = ManualTerminal(body, failed, error)
+        val terminal = ManualTerminal(body, failed, error, interrupted = payload.string("status") == "interrupted")
         if (!capture.canonical) {
             capture.terminal = terminal
             return

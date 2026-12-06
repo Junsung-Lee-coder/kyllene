@@ -1,5 +1,7 @@
 package dev.hermeskotlin.wear
 
+import com.google.android.gms.tasks.Task
+import com.google.android.gms.tasks.TaskCompletionSource
 import com.google.android.gms.wearable.DataEvent
 import com.google.android.gms.wearable.DataEventBuffer
 import com.google.android.gms.wearable.ChannelClient
@@ -26,6 +28,24 @@ class WatchListenerService : WearableListenerService() {
 
     override fun onMessageReceived(event: MessageEvent) {
         app.link.onMessage(event.path, event.data, event.sourceNodeId)
+    }
+
+    override fun onRequest(nodeId: String, path: String, request: ByteArray): Task<ByteArray>? {
+        if (path != WearPaths.LATE_SPEECH_READY) return super.onRequest(nodeId, path, request)
+        val reply = TaskCompletionSource<ByteArray>()
+        app.scope.launch {
+            var adopted = false
+            try {
+                adopted = app.link.onLateSpeechReady(request, nodeId)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // No receiver acknowledgement on malformed or otherwise unverified state.
+            } finally {
+                reply.setResult(byteArrayOf(if (adopted) 1 else 0))
+            }
+        }
+        return reply.task
     }
 
     override fun onChannelOpened(channel: ChannelClient.Channel) {
