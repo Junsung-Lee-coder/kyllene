@@ -1,5 +1,6 @@
 package dev.hermeskotlin.ui.voice
 
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -82,6 +83,7 @@ class AndroidLateReadStartTest {
         backgroundScope.coroutineContext[Job]!!.invokeOnCompletion { readerScope.cancel() }
         val player = AndroidSpeechPlayer(context)
         val reader = LatestVoiceReplies(gateway.audio, player, readerScope, enabled = { true }, account = { "acct-A" },
+            mediaBusy = VoiceMedia.busy,
             onOutcome = { outcomes.value = outcomes.value + it })
         val voice = VoiceController(
             gateway.audio, Recorder(), Player(), backgroundScope, backgroundScope, keepAlive = KeepAlive(),

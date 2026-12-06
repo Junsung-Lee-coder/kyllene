@@ -1,0 +1,795 @@
+package dev.hermeskotlin.core.wear
+
+import dev.hermeskotlin.core.auth.AuthApi
+import dev.hermeskotlin.core.auth.NativeSession
+import dev.hermeskotlin.core.auth.NativeTokens
+import dev.hermeskotlin.core.auth.PersistentCookiesStorage
+import dev.hermeskotlin.core.auth.VerifiedAccounts
+import dev.hermeskotlin.core.bots.BotChats
+import dev.hermeskotlin.core.bots.BotsApi
+import dev.hermeskotlin.core.chat.ChatHost
+import dev.hermeskotlin.core.chat.ChatSession
+import dev.hermeskotlin.core.connection.ConnectionState
+import dev.hermeskotlin.core.gateway.GatewayRepository
+import dev.hermeskotlin.core.gateway.SavedGateway
+import dev.hermeskotlin.core.profiles.ProfileStore
+import dev.hermeskotlin.core.rpc.FakeGateway
+import dev.hermeskotlin.core.rpc.json
+import dev.hermeskotlin.core.sessions.SessionsApi
+import dev.hermeskotlin.core.settings.AppSettings
+import dev.hermeskotlin.core.settings.SettingsStore
+import dev.hermeskotlin.core.storage.InMemoryKeyValueStore
+import dev.hermeskotlin.core.voice.AudioApi
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
+import dev.hermeskotlin.core.voice.SpeechPlayer
+import dev.hermeskotlin.core.voice.SpokenAudio
+import dev.hermeskotlin.wearlink.LateWatchClip
+import dev.hermeskotlin.wearlink.PhoneStatus
+import dev.hermeskotlin.wearlink.RecordedAsk
+import dev.hermeskotlin.wearlink.WatchInput
+import dev.hermeskotlin.wearlink.ReplyPhase
+import dev.hermeskotlin.wearlink.ReplySpeech
+import dev.hermeskotlin.wearlink.ReplyUpdate
+import dev.hermeskotlin.wearlink.WatchAsk
+import dev.hermeskotlin.wearlink.WatchScope
+import dev.hermeskotlin.wearlink.WearJson
+import dev.hermeskotlin.wearlink.WearPaths
+import io.ktor.client.engine.mock.toByteArray
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+
+/**
+ * Late background completions after a Watch Talk ask on the real [WatchRelay], [ChatSession] and [FakeGateway].
+ * Exercises the recorded watch ask path (proven spoken via recording payload) and checks that later autonomous
+ * wake finals and standalone scheduled cron notes are voiced and streamed to the originating watch when phone
+ * `readBackgroundCompletions` is on and the watch allows speech, while unmarked plain text, default-off settings
+ * and watch speech-off stay silent for later completions without regressing immediate replies.
+ */
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+class WatchLateRepliesTest {
+
+    private class Packet(val node: String, val path: String, val data: ByteArray)
+
+    private class RecordingOutbox : WatchOutbox {
+        val messages = MutableStateFlow<List<Packet>>(emptyList())
+        val streams = MutableStateFlow<List<Packet>>(emptyList())
+
+        override suspend fun send(node: String, path: String, data: ByteArray): Boolean {
+            messages.update { it + Packet(node, path, data) }
+            return true
+        }
+
+        var reachable = true
+        override suspend fun watchReachable(node: String): Boolean = reachable && node == "watch-1"
+
+        override suspend fun stream(node: String, path: String, data: ByteArray): Boolean {
+            streams.update { it + Packet(node, path, data) }
+            return true
+        }
+
+        fun replies(): List<ReplyUpdate> = messages.value
+            .filter { it.path == WearPaths.REPLY }
+            .mapNotNull { WearJson.decode<ReplyUpdate>(it.data) }
+    }
+
+    private class Rig(
+        val relay: WatchRelay,
+        val gateway: FakeGateway,
+        val outbox: RecordingOutbox,
+        val speakBodies: MutableStateFlow<List<String>>,
+        val latest: LatestVoiceReplies,
+        val phonePlays: MutableStateFlow<Int>,
+        val account: MutableStateFlow<String?>,
+        val laterSynthesisGate: CompletableDeferred<Unit>?,
+        val laterSynthesisEntered: CompletableDeferred<Unit>,
+        val phoneAtStart: CompletableDeferred<Unit>,
+        val phoneReady: CompletableDeferred<Unit>?,
+        val phoneFinished: CompletableDeferred<Unit>,
+        val settings: SettingsStore,
+        val transcriptionEntered: CompletableDeferred<Unit>,
+        val transcriptionCount: MutableStateFlow<Int>,
+        val transcribe: CompletableDeferred<Unit>?,
+        val immediateEntered: CompletableDeferred<Unit>,
+        val finishImmediateTts: CompletableDeferred<Unit>?,
+        val setHistory: (String) -> Unit,
+    )
+
+    private val watchNode = "watch-1"
+    private val watchScope = WatchScope(FakeGateway.URL.value, "rin")
+    private val prompt6 = """{"id":6,"role":"user","content":"Remind me in 15 minutes"}"""
+    private val ack7 = """{"id":7,"role":"assistant","content":"Set."}"""
+
+    private fun rows(vararg row: String) = """{"session_id":"stored-1","messages":[${row.joinToString(",")}]}"""
+
+    private fun stamped(type: String, admission: String, generation: Long, payload: String) =
+        """{"jsonrpc":"2.0","method":"event","params":{"type":"$type","session_id":"rt1","admission_id":"$admission",""" +
+            """"authority_epoch":1,"execution_generation":$generation,"payload":$payload}}"""
+
+    private fun cronNote(id: Long, body: String, producer: String = "cron"): String {
+        val text = "Cronjob Response: reminder\n(job_id: 0a1b2c3d4e5f)\n-------------\n\n$body"
+        return """{"id":$id,"role":"user","content":${JsonPrimitive(text)},"display_kind":"internal_notification",""" +
+            """"display_metadata":{"completion_note":[${JsonPrimitive("""["$producer","local:chat","u$id"]""")}]}}"""
+    }
+
+    private suspend fun TestScope.rig(readBackground: Boolean = true, holdLater: Boolean = false, holdPhone: Boolean = false, holdTranscribe: Boolean = false,
+                                      holdImmediateTts: Boolean = false, fallback: Boolean = false, cold: Boolean = false): Rig {
+        val store = InMemoryKeyValueStore()
+        var history = rows()
+        val speakBodies = MutableStateFlow<List<String>>(emptyList())
+        val phonePlays = MutableStateFlow(0)
+        val account = MutableStateFlow<String?>("u1")
+        val laterSynthesisGate = if (holdLater) CompletableDeferred<Unit>() else null
+        val laterSynthesisEntered = CompletableDeferred<Unit>()
+        val phoneAtStart = CompletableDeferred<Unit>()
+        val phoneReady = if (holdPhone) CompletableDeferred<Unit>() else null
+        val phoneFinished = CompletableDeferred<Unit>()
+        val transcriptionEntered = CompletableDeferred<Unit>()
+        val transcriptionCount = MutableStateFlow(0)
+        val transcribe = if (holdTranscribe) CompletableDeferred<Unit>() else null
+        val immediateEntered = CompletableDeferred<Unit>()
+        val finishImmediateTts = if (holdImmediateTts) CompletableDeferred<Unit>() else null
+        val gateway = FakeGateway(backgroundScope, reconnects = true).apply {
+            ready = { """{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}""" }
+            answer = { call ->
+                when (call.method) {
+                    "session.create" -> """{"session_id":"rt1","stored_session_id":"stored-1","execution_generation":1,"message_count":0,"messages":[],"info":{}}"""
+                    "session.resume" -> """{"session_id":"rt1","running":false,"execution_generation":1}"""
+                    "prompt.submit" -> """{"admission_id":"own","status":"queued","authority_epoch":1}"""
+                    else -> "{}"
+                }
+            }
+            http = { request ->
+                when (request.url.encodedPath) {
+                    "/api/auth/me" -> json("""{"user_id":${account.value?.let(::JsonPrimitive)},"provider":"github"}""")
+                    "/api/audio/transcribe" -> {
+                        transcriptionCount.update { it + 1 }
+                        transcriptionEntered.complete(Unit)
+                        transcribe?.await()
+                        json("""{"ok":true,"transcript":"Remind me in 15 minutes"}""")
+                    }
+                    "/api/audio/speak" -> {
+                        val text = Json.parseToJsonElement(request.body.toByteArray().decodeToString())
+                            .jsonObject.getValue("text").jsonPrimitive.content
+                        speakBodies.update { it + text }
+                        if (text == "Set.") {
+                            immediateEntered.complete(Unit)
+                            finishImmediateTts?.await()
+                        } else {
+                            laterSynthesisEntered.complete(Unit)
+                            laterSynthesisGate?.await()
+                        }
+                        if (text == "Set." && fallback) json("{}", io.ktor.http.HttpStatusCode.BadRequest) else json("""{"data_url":"data:audio/mpeg;base64,AAAA","mime_type":"audio/mpeg"}""")
+                    }
+                    "/api/audio/tts-lease" -> json("""{"ok":true}""")
+                    "/api/sessions/stored-1/messages" -> json(history)
+                    else -> json("""{"ok":true}""")
+                }
+            }
+            if (!cold) start(awaitConnected = true)
+        }
+        val tokens = NativeTokens(store).apply { set(FakeGateway.URL, NativeSession("access", "refresh")) }
+        val auth = AuthApi(gateway.client, PersistentCookiesStorage(store), tokens)
+        val gateways = GatewayRepository(store).apply { save(SavedGateway(FakeGateway.URL.value)) }
+        val profiles = ProfileStore(store).apply { set(FakeGateway.URL, "rin") }
+        val sessions = SessionsApi(gateway.client)
+        val audio = AudioApi(gateway.client)
+        val host = ChatHost(gateway.connection, sessions, backgroundScope)
+        val bots = BotsApi(gateway.connection)
+        val settings = SettingsStore(store, backgroundScope).apply {
+            update { it.copy(readBackgroundCompletions = readBackground) }
+            settings.first { it?.readBackgroundCompletions == readBackground }
+        }
+        val outbox = RecordingOutbox()
+        val player = object : SpeechPlayer {
+            override suspend fun play(audio: SpokenAudio) { phonePlays.update { it + 1 } }
+            override suspend fun playIf(audio: SpokenAudio, mayStart: () -> Boolean): Boolean {
+                phoneAtStart.complete(Unit)
+                try {
+                    phoneReady?.await()
+                    if (!mayStart()) return false
+                    play(audio)
+                    return true
+                } finally { phoneFinished.complete(Unit) }
+            }
+        }
+        val accounts = VerifiedAccounts(gateway.connection, auth::me)
+        val latest = LatestVoiceReplies(audio, player, backgroundScope,
+            enabled = { settings.settings.value?.readBackgroundCompletions == true },
+            account = accounts::owner, watchAccount = accounts::freshOwner)
+        val relay = WatchRelay(
+            gateways = gateways,
+            auth = auth,
+            profiles = profiles,
+            connection = gateway.connection,
+            sessions = sessions,
+            audio = audio,
+            host = host,
+            appScope = backgroundScope,
+            outbox = outbox,
+            bots = bots,
+            botChats = BotChats(bots),
+            settings = settings,
+            latestReplies = latest,
+        )
+        return Rig(relay, gateway, outbox, speakBodies, latest, phonePlays, account, laterSynthesisGate,
+            laterSynthesisEntered, phoneAtStart, phoneReady, phoneFinished, settings,
+            transcriptionEntered, transcriptionCount, transcribe, immediateEntered, finishImmediateTts) { history = it }
+    }
+
+    /** Completes the originating watch ask on a brand-new chat (`stored-1`) and verifies its immediate reply. */
+    private suspend fun TestScope.askAndFinishImmediate(
+        rig: Rig,
+        askId: String,
+        recording: ByteArray?,
+        text: String = "",
+        speak: Boolean = true,
+        recognized: Boolean = false,
+        epoch: String = rig.latest.phoneEpoch(watchNode),
+        inputOrder: Long = 1,
+        marked: Boolean = true,
+    ): ChatSession {
+        val ask = WatchAsk(
+            id = askId,
+            text = text,
+            chatId = null,
+            speak = speak,
+            audioType = if (recording != null) "audio/wav" else null,
+            scope = watchScope,
+            input = if (marked) WatchInput(epoch, inputOrder) else null,
+            recognizedSpeech = recognized,
+        )
+        rig.relay.ask(watchNode, ask, recording)
+        val session = rig.relay.session.filterNotNull().first()
+        session.state.first { it.running && it.storedSessionId == "stored-1" }
+        runCurrent()
+        rig.gateway.socket.push(stamped("message.start", "own", 2, "{}"))
+        rig.gateway.socket.push(stamped("message.complete", "own", 2, """{"admission_id":"own","text":"Set.","status":"complete"}"""))
+        rig.relay.busy.first { !it }
+        val done = rig.outbox.replies().lastOrNull { it.askId == askId && it.phase == ReplyPhase.Done }
+        assertNotNull(done, "originating watch ask must deliver ReplyPhase.Done")
+        assertEquals("Set.", done.text)
+        assertEquals("stored-1", done.chatId)
+        if (speak) {
+            assertEquals(ReplySpeech.Coming, done.speech)
+            assertEquals(listOf("Set."), rig.speakBodies.value)
+            val immediatePath = WearPaths.speechPath(askId, 0, 1, "audio/mpeg")
+            assertTrue(
+                rig.outbox.streams.value.any { it.node == watchNode && it.path == immediatePath },
+                "immediate reply clip must be streamed to the originating watch",
+            )
+        } else {
+            assertEquals(ReplySpeech.Off, done.speech)
+            assertEquals(emptyList<String>(), rig.speakBodies.value)
+            assertTrue(rig.outbox.streams.value.isEmpty())
+        }
+        return session
+    }
+
+    private fun Rig.beginRecorded(epoch: String = latest.phoneEpoch(watchNode), order: Long = 1, dispatchEpoch: String? = null) {
+        val ask = WatchAsk("review", scope = watchScope, audioType = "audio/wav", input = WatchInput(epoch, order, dispatchEpoch))
+        val (received, audio) = checkNotNull(RecordedAsk.read(RecordedAsk.write(ask, byteArrayOf(1))))
+        relay.ask(watchNode, received, audio)
+    }
+
+    private suspend fun Rig.refreshedPhoneEpoch(): String {
+        relay.status(watchNode, requestId = "reconnect")
+        return checkNotNull(outbox.messages.first { rows -> rows.any { it.path == WearPaths.STATUS } }
+            .first { it.path == WearPaths.STATUS }.let { WearJson.decode<PhoneStatus>(it.data)?.lateEpoch })
+    }
+
+    private suspend fun TestScope.waitForTurn(s: Rig): ChatSession = s.relay.session.filterNotNull().first().also {
+        it.state.first { state -> state.running && state.storedSessionId == "stored-1" }
+        runCurrent()
+    }
+
+    private fun Rig.completeTurn() {
+        gateway.socket.push(stamped("message.start", "own", 2, "{}"))
+        gateway.socket.push(stamped("message.complete", "own", 2, """{"admission_id":"own","text":"Set.","status":"complete"}"""))
+    }
+
+    private suspend fun TestScope.changeAuthority(s: Rig, pairing: Boolean) {
+        if (pairing) {
+            s.outbox.reachable = false
+            s.relay.lateWatches(emptySet())
+            runCurrent()
+            s.outbox.reachable = true
+            s.relay.lateWatches(setOf(watchNode))
+            s.latest.phoneEpoch(watchNode)
+        } else {
+            s.settings.update { it.copy(readBackgroundCompletions = false) }
+            s.settings.settings.first { it?.readBackgroundCompletions == false }
+            runCurrent()
+            s.settings.update { it.copy(readBackgroundCompletions = true) }
+            s.settings.settings.first { it?.readBackgroundCompletions == true }
+            runCurrent()
+        }
+    }
+
+    private suspend fun TestScope.retiredWhileTurnRuns(pairing: Boolean, beforeArm: Boolean) {
+        val s = rig(holdTranscribe = beforeArm)
+        try {
+            s.beginRecorded()
+            val session = if (beforeArm) {
+                s.transcriptionEntered.await()
+                check(s.latest.armedChat == null)
+                changeAuthority(s, pairing)
+                s.transcribe!!.complete(Unit)
+                waitForTurn(s)
+            } else {
+                val active = waitForTurn(s)
+                check(s.latest.armedChat === active) { "fixture failed to arm the original request" }
+                changeAuthority(s, pairing)
+                check(s.latest.armedChat == null) { "fixture failed to retire the first arm" }
+                active
+            }
+            s.completeTurn()
+            s.relay.busy.first { !it }
+            check(s.outbox.replies().any { it.askId == "review" && it.phase == ReplyPhase.Done && it.text == "Set." })
+            deliverWake(s, session, "15 minutes have passed.")
+            assertEquals(listOf(WearPaths.speechPath("review", 0, 1, "audio/mpeg")), s.outbox.streams.value.map { it.path },
+                "retired Watch provenance must never arm for that request again")
+        } finally { s.relay.close() }
+    }
+
+    @Test fun linkReturnCannotRearmARequestRetiredAfterFirstArm() = runTest(timeout = 10.seconds) {
+        retiredWhileTurnRuns(pairing = true, beforeArm = false)
+    }
+
+    @Test fun linkReturnCannotArmARequestRetiredWhileStillTranscribing() = runTest(timeout = 10.seconds) {
+        retiredWhileTurnRuns(pairing = true, beforeArm = true)
+    }
+
+    @Test fun settingReenabledCannotRearmARequestRetiredAfterFirstArm() = runTest(timeout = 10.seconds) {
+        retiredWhileTurnRuns(pairing = false, beforeArm = false)
+    }
+
+    @Test fun settingReenabledCannotArmARequestRetiredWhileStillTranscribing() = runTest(timeout = 10.seconds) {
+        retiredWhileTurnRuns(pairing = false, beforeArm = true)
+    }
+
+    @Test fun staleLinkStampAfterReconnectKeepsTheOrdinaryAskButNeverArms() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val old = s.latest.phoneEpoch(watchNode)
+            changeAuthority(s, pairing = true)
+            val fresh = s.refreshedPhoneEpoch()
+            s.beginRecorded(epoch = old, order = 2, dispatchEpoch = fresh)
+            runCurrent()
+            assertEquals(1, s.gateway.sent("prompt.submit").size, "stale late-link stamp must not drop the ordinary ask")
+            val session = waitForTurn(s)
+            s.completeTurn()
+            s.relay.busy.first { !it }
+            assertTrue(s.outbox.replies().any { it.askId == "review" && it.phase == ReplyPhase.Done && it.text == "Set." })
+            deliverWake(s, session, "15 minutes have passed.")
+            assertEquals(listOf(WearPaths.speechPath("review", 0, 1, "audio/mpeg")), s.outbox.streams.value.map { it.path })
+        } finally { s.relay.close() }
+    }
+
+    @Test fun anOldRecordingReleasedAfterReconnectCannotReplaceTheActiveNewLinkAsk() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val old = s.latest.phoneEpoch(watchNode)
+            val oldAsk = WatchAsk("old-recording", chatId = "old-chat", scope = watchScope,
+                audioType = "audio/wav", input = WatchInput(old, 1))
+            // Capture this frame before the break; finish delivering its existing channel after the new Ask is active.
+            val oldFrame = RecordedAsk.write(oldAsk, byteArrayOf(1, 2, 3, 4))
+            s.relay.expect()
+            changeAuthority(s, pairing = true)
+            s.beginRecorded(epoch = s.latest.phoneEpoch(watchNode), order = 2)
+            val active = waitForTurn(s)
+            check(s.transcriptionCount.value == 1 && s.gateway.sent("prompt.submit").size == 1)
+            check(s.latest.armedChat === active && active.state.value.running)
+
+            val (received, audio) = checkNotNull(RecordedAsk.read(oldFrame))
+            s.relay.ask(watchNode, received, audio)
+            runCurrent()
+            assertEquals(1, s.transcriptionCount.value, "a retired upload must be refused before speech transcription")
+            assertEquals(1, s.gateway.sent("prompt.submit").size)
+            assertTrue(s.relay.session.value === active && active.state.value.running, "the active Ask may not be replaced or interrupted")
+            assertTrue(s.latest.armedChat === active, "the old recording may not replace the slot")
+            assertTrue(s.outbox.replies().none { it.askId == oldAsk.id })
+
+            s.completeTurn()
+            s.relay.busy.first { !it }
+            assertTrue(s.outbox.replies().any { it.askId == "review" && it.phase == ReplyPhase.Done && it.text == "Set." })
+            deliverWake(s, active, "15 minutes have passed.")
+            assertEquals("review", s.offered().askId)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun dispatchUsesTheConfirmedLinkWithoutRebasingOldOrderOrRepeatingAnAsk() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val old = s.latest.phoneEpoch(watchNode)
+            changeAuthority(s, pairing = true)
+            val fresh = s.refreshedPhoneEpoch()
+            s.beginRecorded(epoch = fresh, order = 10, dispatchEpoch = fresh)
+            val active = waitForTurn(s)
+            check(s.transcriptionCount.value == 1 && s.latest.armedChat === active)
+            listOf(WatchInput(old, 11, old), WatchInput(old, 9, fresh), WatchInput(fresh, 10, fresh)).forEachIndexed { i, input ->
+                val stale = WatchAsk("obsolete-$i", chatId = "old-chat", scope = watchScope, audioType = "audio/wav", input = input)
+                val (received, audio) = checkNotNull(RecordedAsk.read(RecordedAsk.write(stale, byteArrayOf(1))))
+                s.relay.ask(watchNode, received, audio)
+            }
+            runCurrent()
+            assertEquals(1, s.transcriptionCount.value, "old link, rebased lower ordinal and duplicate ordinal all fail before ASR")
+            assertEquals(1, s.gateway.sent("prompt.submit").size)
+            assertTrue(s.relay.session.value === active && s.latest.armedChat === active)
+            s.completeTurn()
+            s.relay.busy.first { !it }
+            deliverWake(s, active, "15 minutes have passed.")
+            assertEquals("review", s.offered().askId)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun aFreshAskWithTheNewLinkStampCanArmAfterReconnect() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val old = s.latest.phoneEpoch(watchNode)
+            changeAuthority(s, pairing = true)
+            val refreshed = s.latest.phoneEpoch(watchNode)
+            assertFalse(old == refreshed)
+            val session = askAndFinishImmediate(s, "fresh-link", byteArrayOf(1), epoch = refreshed)
+            deliverWake(s, session, "15 minutes have passed.")
+            assertEquals("fresh-link", s.offered().askId)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun explicitRetirementBeforeFirstArmDoesNotCancelTheOrdinaryReply() = runTest(timeout = 10.seconds) {
+        val s = rig(holdTranscribe = true)
+        try {
+            s.beginRecorded()
+            s.transcriptionEntered.await()
+            s.relay.retireLateSpeech(watchNode, "review")
+            s.transcribe!!.complete(Unit)
+            val session = waitForTurn(s)
+            s.completeTurn()
+            s.relay.busy.first { !it }
+            assertTrue(s.outbox.replies().any { it.phase == ReplyPhase.Done && it.text == "Set." })
+            deliverWake(s, session, "15 minutes have passed.")
+            assertEquals(listOf(WearPaths.speechPath("review", 0, 1, "audio/mpeg")), s.outbox.streams.value.map { it.path })
+        } finally { s.relay.close() }
+    }
+
+    private suspend fun TestScope.immediateGoesFirst(fallback: Boolean) {
+        val s = rig(holdImmediateTts = true, fallback = fallback)
+        try {
+            s.beginRecorded()
+            val session = waitForTurn(s)
+            s.completeTurn()
+            s.immediateEntered.await()
+            check(s.outbox.replies().any { it.phase == ReplyPhase.Done && it.speech == ReplySpeech.Coming })
+            deliverWake(s, session, "15 minutes have passed.")
+            assertTrue(s.outbox.streams.value.isEmpty(), "late offer beat the still-pending immediate reply or fallback")
+            s.finishImmediateTts!!.complete(Unit)
+            s.relay.busy.first { !it }
+            if (fallback) assertTrue(s.outbox.replies().any { it.speech == ReplySpeech.Unavailable })
+            else assertEquals(WearPaths.speechPath("review", 0, 1, "audio/mpeg"), s.outbox.streams.value.first().path)
+            s.offered()
+        } finally { s.relay.close() }
+    }
+
+    @Test fun slowImmediateClipIsOfferedBeforeItsLateResult() = runTest(timeout = 10.seconds) { immediateGoesFirst(false) }
+    @Test fun slowImmediateFallbackIsAnnouncedBeforeItsLateResult() = runTest(timeout = 10.seconds) { immediateGoesFirst(true) }
+
+    /** Pushes a live autonomous wake final and waits for [session] to publish it on [ChatSession.laterTurns]. */
+    private suspend fun TestScope.deliverWake(rig: Rig, session: ChatSession, body: String) {
+        val observed = MutableStateFlow<List<ChatSession.LaterTurn>>(emptyList())
+        val collector = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            session.laterTurns.collect { turn -> observed.update { it + turn } }
+        }
+        try {
+            rig.gateway.socket.push(
+                stamped("message.start", "wake1", 4, """{"display_kind":"process_complete","display_text":"Process finished","text":"(internal)"}"""),
+            )
+            rig.gateway.socket.push(
+                stamped("message.complete", "wake1", 4, """{"admission_id":"wake1","text":${JsonPrimitive(body)},"status":"complete"}"""),
+            )
+            observed.first { list -> list.any { it is ChatSession.LaterTurn.Final && it.body == body && it.kind == ChatSession.LaterTurn.Kind.Wake } }
+            runCurrent()
+            advanceTimeBy(1_000)
+            runCurrent()
+        } finally {
+            collector.cancel()
+        }
+    }
+
+    /** Pushes a standalone scheduled cron completion note and waits for [session] to publish it on [ChatSession.laterTurns]. */
+    private suspend fun TestScope.deliverCronNote(rig: Rig, session: ChatSession, body: String) {
+        val observed = MutableStateFlow<List<ChatSession.LaterTurn>>(emptyList())
+        val collector = backgroundScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            session.laterTurns.collect { turn -> observed.update { it + turn } }
+        }
+        try {
+            rig.setHistory(rows(prompt6, ack7, cronNote(8, "Pattern matched.", producer = "watch_match"), cronNote(9, body)))
+            rig.gateway.socket.push(stamped("message.start", "cron1", 4, "{}"))
+            rig.gateway.socket.push(stamped("message.complete", "cron1", 4, """{"admission_id":"cron1","text":"","status":"complete"}"""))
+            observed.first { list -> list.any { it is ChatSession.LaterTurn.Final && it.body == body && it.kind == ChatSession.LaterTurn.Kind.CronNote } }
+            runCurrent()
+            advanceTimeBy(1_000)
+            runCurrent()
+        } finally {
+            collector.cancel()
+        }
+    }
+
+    @Test
+    fun recordedWatchTalkReadsLaterWakeFinalOnOriginatingWatch() = runTest(timeout = 10.seconds) {
+        val s = rig(readBackground = true, cold = true)
+        try {
+            assertEquals(ConnectionState.Idle, s.gateway.connection.state.value)
+            val session = askAndFinishImmediate(s, askId = "ask-1", recording = byteArrayOf(1, 2, 3, 4))
+            val immediateClipPath = WearPaths.speechPath("ask-1", 0, 1, "audio/mpeg")
+
+            deliverWake(s, session, "15 minutes have passed.")
+
+            assertEquals(
+                listOf("Set.", "15 minutes have passed."),
+                s.speakBodies.value,
+                "a late autonomous wake final after a recorded Watch Talk ask must be voiced for the originating watch",
+            )
+            assertTrue(
+                s.outbox.streams.value.any { it.node == watchNode && it.path != immediateClipPath },
+                "a late autonomous wake final must stream voice audio to the originating watch node (streams=${s.outbox.streams.value.map { it.node to it.path }})",
+            )
+        } finally {
+            s.relay.close()
+        }
+    }
+
+    @Test
+    fun recordedWatchTalkReadsLaterCronNoteOnOriginatingWatch() = runTest(timeout = 10.seconds) {
+        val s = rig(readBackground = true)
+        try {
+            val session = askAndFinishImmediate(s, askId = "ask-cron", recording = byteArrayOf(1, 2, 3, 4))
+            val immediateClipPath = WearPaths.speechPath("ask-cron", 0, 1, "audio/mpeg")
+
+            deliverCronNote(s, session, "15 minutes have passed.")
+
+            assertEquals(
+                listOf("Set.", "15 minutes have passed."),
+                s.speakBodies.value,
+                "a late scheduled cron note after a recorded Watch Talk ask must be voiced for the originating watch",
+            )
+            assertTrue(
+                s.outbox.streams.value.any { it.node == watchNode && it.path != immediateClipPath },
+                "a late scheduled cron note must stream voice audio to the originating watch node (streams=${s.outbox.streams.value.map { it.node to it.path }})",
+            )
+        } finally {
+            s.relay.close()
+        }
+    }
+
+    @Test
+    fun typedWatchAskDoesNotArmLateWakeFinal() = runTest(timeout = 10.seconds) {
+        val s = rig(readBackground = true)
+        try {
+            val session = askAndFinishImmediate(
+                s,
+                askId = "ask-typed",
+                recording = null,
+                text = "Remind me in 15 minutes",
+                marked = false,
+            )
+
+            deliverWake(s, session, "15 minutes have passed.")
+
+            assertEquals(listOf("Set."), s.speakBodies.value, "unmarked plain text watch ask must not arm late reading")
+            assertEquals(1, s.outbox.streams.value.size, "no late clip may be streamed for a typed watch ask")
+        } finally {
+            s.relay.close()
+        }
+    }
+
+    private suspend fun Rig.offered(): LateWatchClip {
+        val packets = outbox.streams.first { s -> s.any { it.path == WearPaths.LATE_SPEECH } }
+        val packet = packets.single { it.path == WearPaths.LATE_SPEECH }
+        assertEquals(watchNode, packet.node)
+        assertEquals(0, phonePlays.value, "a Watch result must not use the Phone player")
+        return assertNotNull(LateWatchClip.read(packet.data)).first
+    }
+
+    @Test
+    fun recognizedWatchAskUsesSameWireRouteAndPhonePermitsOnlyTheExactClipOnce() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "recognized", null, "Remind me in 15 minutes", recognized = true)
+            deliverWake(s, session, "15 minutes have passed.")
+            val clip = s.offered()
+            assertEquals(watchScope, clip.scope)
+            assertEquals("stored-1", clip.chatId)
+            assertFalse(s.relay.allowLateSpeech("other-watch", clip))
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip.copy(askId = "other")))
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip.copy(chatId = "other")))
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip.copy(scope = watchScope.copy(profile = "other"))))
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip.copy(report = 99)))
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip.copy(count = 2)))
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip.copy(mimeType = "audio/wav")))
+            assertTrue(s.relay.allowLateSpeech(watchNode, clip))
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip), "retry must not authorize a second start")
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun phoneTextAfterOfferRefusesTheWatchStart() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, "15 minutes have passed.")
+            val clip = s.offered()
+            s.latest.textInput()
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip))
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun watchTextAtRelayBeforeFailedOrMissingAskRefusesTheWatchStart() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, "15 minutes have passed.")
+            val clip = s.offered()
+            s.relay.textInput(watchNode, WatchInput(s.latest.phoneEpoch(watchNode), 2))
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip))
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun phoneTextDuringSynthesisNeverStreamsTheLateClip() = runTest(timeout = 10.seconds) {
+        val s = rig(holdLater = true)
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, "15 minutes have passed.")
+            s.laterSynthesisEntered.await()
+            s.latest.textInput()
+            s.laterSynthesisGate!!.complete(Unit)
+            advanceTimeBy(2_000)
+            runCurrent()
+            assertEquals(listOf(WearPaths.speechPath("record", 0, 1, "audio/mpeg")), s.outbox.streams.value.map { it.path })
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun phoneTextOvertakesTheRecordingUploadWithoutChangingItsImmediateReply() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val old = s.latest.phoneEpoch(watchNode)
+            s.latest.textInput()
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1), epoch = old)
+            assertEquals(null, s.latest.armedChat)
+            deliverWake(s, session, "15 minutes have passed.")
+            assertEquals(listOf("Set."), s.speakBodies.value)
+            assertEquals(1, s.outbox.streams.value.size)
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun newerWatchTextOvertakesAnOlderRecordingBeforeItsChannelCloses() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val epoch = s.latest.phoneEpoch(watchNode)
+            s.relay.textInput(watchNode, WatchInput(epoch, 2))
+            s.relay.ask(watchNode, WatchAsk("older", scope = watchScope, input = WatchInput(epoch, 1)), byteArrayOf(1))
+            runCurrent()
+            assertEquals(null, s.relay.session.value)
+            assertEquals(0, s.gateway.sent("prompt.submit").size)
+            assertEquals(null, s.latest.armedChat)
+            assertTrue(s.outbox.streams.value.isEmpty())
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun watchOfferStillRequiresSameAccountAndPairAtStart() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, "15 minutes have passed.")
+            val clip = s.offered()
+            s.account.value = null
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip))
+            s.account.value = "u2"
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip))
+            s.account.value = "u1"
+            val oldLink = s.latest.phoneEpoch(watchNode)
+            s.relay.lateWatches(emptySet())
+            s.relay.lateWatches(setOf(watchNode))
+            val newLink = s.latest.phoneEpoch(watchNode)
+            assertFalse(oldLink == newLink)
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip), "reconnect may not resurrect the old slot")
+            assertEquals(null, s.latest.watchInput(watchNode, WatchInput(oldLink, 7), text = false), "late upload from the old link")
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun watchTextAtRelayClosesThePhonePlayersActualStartGate() = runTest(timeout = 10.seconds) {
+        val s = rig(holdPhone = true)
+        try {
+            val session = askAndFinishImmediate(s, "typed-origin", null, "Remind me in 15 minutes")
+            val phone = s.latest.voiceInput()
+            s.latest.follow(session, FakeGateway.URL, "rin", phone)
+            deliverWake(s, session, "15 minutes have passed.")
+            s.phoneAtStart.await()
+            s.relay.textInput(watchNode, WatchInput(s.latest.phoneEpoch(watchNode), 2))
+            s.phoneReady!!.complete(Unit)
+            s.phoneFinished.await()
+            assertEquals(0, s.phonePlays.value)
+            assertFalse(s.latest.isLatest(phone))
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun oldWatchRecordingWithNoInputStampKeepsItsImmediateVoiceOnly() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "old-watch", byteArrayOf(1), marked = false)
+            deliverWake(s, session, "15 minutes have passed.")
+            assertEquals(listOf("Set."), s.speakBodies.value)
+            assertEquals(listOf(WearPaths.speechPath("old-watch", 0, 1, "audio/mpeg")), s.outbox.streams.value.map { it.path })
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun aNewerPhoneVoiceTicketReplacesWatchAuthorityInTheSameSlot() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, "15 minutes have passed.")
+            val clip = s.offered()
+            val phone = s.latest.voiceInput()
+            s.latest.follow(session, FakeGateway.URL, "rin", phone)
+            assertEquals(session, s.latest.armedChat)
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip))
+            assertTrue(s.latest.isLatest(phone))
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun recordedWatchAskWithSettingOffKeepsImmediateReplyAndSilencesLateFinal() = runTest(timeout = 10.seconds) {
+        assertFalse(AppSettings().readBackgroundCompletions, "reading background results aloud must stay off by default")
+        val s = rig(readBackground = false)
+        try {
+            val session = askAndFinishImmediate(s, askId = "ask-off", recording = byteArrayOf(1, 2, 3, 4))
+
+            deliverWake(s, session, "15 minutes have passed.")
+
+            assertEquals(listOf("Set."), s.speakBodies.value, "setting OFF must keep late watch finals silent")
+            assertEquals(1, s.outbox.streams.value.size, "setting OFF must not stream late watch clips")
+        } finally {
+            s.relay.close()
+        }
+    }
+
+    @Test
+    fun recordedWatchAskWithWatchSpeechOffKeepsBothImmediateAndLateSilent() = runTest(timeout = 10.seconds) {
+        val s = rig(readBackground = true)
+        try {
+            val session = askAndFinishImmediate(s, askId = "ask-muted", recording = byteArrayOf(1, 2, 3, 4), speak = false)
+
+            deliverWake(s, session, "15 minutes have passed.")
+
+            assertEquals(emptyList<String>(), s.speakBodies.value, "watch speech OFF must not synthesize late finals")
+            assertTrue(s.outbox.streams.value.isEmpty(), "watch speech OFF must not stream late clips")
+        } finally {
+            s.relay.close()
+        }
+    }
+}

@@ -1,5 +1,11 @@
 package dev.hermeskotlin.android.notify
 
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+
 import android.os.Build
 import dev.hermeskotlin.android.phone.AndroidPhoneTools
 import dev.hermeskotlin.android.phone.ChatTargets
@@ -49,7 +55,13 @@ val notifyModule = module {
     single { ChatServiceKeeper(androidContext()) }
     single { SignInKeeper(androidContext(), get()) } bind SignInKeepAlive::class
     single { LiveUpdateNotifier(get(), get(), get(), get(), get(), get()) }
-    single { ChatNotifier(get(), get(), get(), get(), get(), get(), get(), get(), get<WatchRelay>().busy) }
+    single {
+        val relay = get<WatchRelay>()
+        val reader = get<LatestVoiceReplies>()
+        val outside = combine(relay.busy, reader.watching) { busy, watching -> busy || watching }
+            .stateIn(get<CoroutineScope>(), SharingStarted.Eagerly, false)
+        ChatNotifier(get(), get(), get(), get(), get(), get(), get(), get(), outside)
+    }
     single { WatchNotifier(get(), get(), get(), get(), get(), get(), get(), get()) }
     single { BotNotifier(androidContext(), get(), get(), get(), get(), get(), get(), get(), get(), get()) }
     single { RoomNotifier(get(), get(), get(), get(), get(), get()) }

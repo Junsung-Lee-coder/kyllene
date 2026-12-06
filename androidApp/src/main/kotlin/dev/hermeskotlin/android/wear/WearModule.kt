@@ -7,8 +7,8 @@ import dev.hermeskotlin.android.pebble.RoutingOutbox
 import dev.hermeskotlin.core.wear.WatchOutbox
 import dev.hermeskotlin.core.wear.WatchRelay
 import dev.hermeskotlin.ui.voice.CatalogueWatchCallWords
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import dev.hermeskotlin.ui.voice.WatchCalls
-import dev.hermeskotlin.ui.voice.LatestVoiceReplies
 import dev.hermeskotlin.ui.calls.PhoneCallModel
 import org.koin.android.ext.koin.androidContext
 import org.koin.core.module.dsl.viewModel
@@ -30,7 +30,7 @@ val wearModule = module {
     single { PebbleRinger(androidContext(), get(), get(), get(), get()) }
     single {
         val latest = get<LatestVoiceReplies>()
-        WatchRelay(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), CatalogueWatchCallWords) { latest.otherInput() }
+        WatchRelay(get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), get(), words = CatalogueWatchCallWords, latestReplies = latest)
     }
     // The watch's live calls are kept with the phone's (LiveTranscripts).
     single { WatchCalls(get(), get(), get(), get(), get(), transcripts = get()) }

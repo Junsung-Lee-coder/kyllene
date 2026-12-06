@@ -40,6 +40,24 @@ class VerifiedAccountsTest {
     }
 
     @Test
+    fun freshOwnerObservesSameSocketAccountLossWithoutUsingTheTranscriptCache() = runTest(timeout = 10.seconds) {
+        val gw = FakeGateway(backgroundScope).apply {
+            ready = { FakeGateway.QUIET_READY }
+            start(awaitConnected = true)
+        }
+        var user = AuthUser(userId = "u-a", provider = "github")
+        val accounts = VerifiedAccounts(gw.connection) { ApiResult.Success(user) }
+        assertEquals("github\u0000u-a", accounts.owner(FakeGateway.URL))
+        assertEquals("github\u0000u-a", accounts.freshOwner(FakeGateway.URL))
+
+        user = AuthUser(userId = " ", provider = "github")
+        assertNull(accounts.freshOwner(FakeGateway.URL))
+        user = AuthUser(userId = "u-b", provider = "github")
+        assertEquals("github\u0000u-b", accounts.freshOwner(FakeGateway.URL))
+        assertEquals("github\u0000u-a", accounts.owner(FakeGateway.URL))
+    }
+
+    @Test
     fun withoutBothProviderAndUserIdOrAnAnswerItsUnknown() = runTest(timeout = 10.seconds) {
         val gw = FakeGateway(backgroundScope).apply {
             ready = { FakeGateway.QUIET_READY }

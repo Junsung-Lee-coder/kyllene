@@ -16,6 +16,8 @@ import dev.hermeskotlin.wearlink.CallUpdate
 import dev.hermeskotlin.wearlink.ChatList
 import dev.hermeskotlin.wearlink.ChatListRequest
 import dev.hermeskotlin.wearlink.HistoryRequest
+import dev.hermeskotlin.wearlink.LateWatchClip
+import dev.hermeskotlin.wearlink.WatchInput
 import dev.hermeskotlin.wearlink.HistoryPage
 import dev.hermeskotlin.wearlink.HistoryPager
 import dev.hermeskotlin.wearlink.shouldLoadHistory
@@ -258,6 +260,56 @@ class WatchLink(
     private var listRequest: String? = null
     private var profileChecked = false
     private var profileSync = false
+    private var lateEpoch: String? = null
+    private var lateOrigin: LateWatchOrigin? = null
+    private var capture: Long? = null
+    private var inputOrder = 0L
+
+    init {
+        capabilities.addListener({ info ->
+            scope.launch(main) {
+                val origin = lateOrigin ?: return@launch
+                if (info.nodes.none { it.id == origin.node }) forgetLate()
+            }
+        }, WearCapabilities.PHONE)
+    }
+
+    private fun nextInput(): Long {
+        inputOrder = maxOf(inputOrder + 1, SystemClock.elapsedRealtimeNanos())
+        return inputOrder
+    }
+
+    internal fun beginTalkCapture(): Long {
+        quiet()
+        return nextInput().also { capture = it }
+    }
+
+    internal fun ownsTalkCapture(generation: Long): Boolean = capture == generation
+
+    internal fun endTalkCapture(generation: Long) {
+        if (capture == generation) capture = null
+    }
+
+    private fun forgetLate() {
+        val origin = lateOrigin ?: return
+        lateOrigin = null
+        sendLateControl(origin.node, WearPaths.LATE_SPEECH, WearJson.encode(WatchStop(origin.askId)))
+    }
+
+    private fun sendLateControl(node: String, path: String, data: ByteArray) {
+        scope.launch(main) {
+            try {
+                withTimeoutOrNull(5_000) {
+                    if (phoneNow() == node) messages.sendMessage(node, path, data).await()
+                }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { /* The local gate already closed. */ }
+        }
+    }
+
+    fun setSpeak(on: Boolean) {
+        store.setSpeak(on)
+        if (!on) forgetLate()
+    }
 
     /** Checks the phone's browsing profile before the watch uses its remembered selection. */
     suspend fun synchronizeProfile(): Boolean = withContext(main) {
@@ -277,10 +329,14 @@ class WatchLink(
                 if (problem != null) {
                     if (statusRequest?.first == id) {
                         profileChecked = false
+                        lateEpoch = null
+                        forgetLate()
                         _chats.value = null
                     }
                 } else if (withTimeoutOrNull(20_000) { waiting.await() } == null && statusRequest?.first == id) {
                     profileChecked = false
+                    lateEpoch = null
+                    forgetLate()
                     _phone.value = PhoneState.NoHerald
                     _chats.value = null
                 }
@@ -294,6 +350,8 @@ class WatchLink(
 
     private fun resetProfile(next: WatchScope?) {
         clearHistory()
+        lateEpoch = null
+        capture = null
         stop()
         endCall()
         dismissCall()
@@ -316,24 +374,67 @@ class WatchLink(
         speech.onOutputLost = ::quiet
     }
 
-    /** Sends what was said or typed; with [audio], the phone has the gateway transcribe it first. */
-    fun ask(text: String?, audio: ByteArray? = null, audioType: String? = null) {
-        speech.stop()
+    /** Unmarked strings are text; the OS recognizer and recorder have separate entry points. */
+    fun ask(text: String) = ask(text, audio = null, audioType = null, recognized = false)
+
+    // A profile refresh can suspend after the recognizer returned. Do not give the older speech a newer Phone stamp.
+    private fun snapshotTalkInput(): WatchInput = WatchInput(lateEpoch.orEmpty(), nextInput())
+
+    internal fun snapshotRecognizedInput(captureId: Long): WatchInput? =
+        if (ownsTalkCapture(captureId)) snapshotTalkInput() else null
+
+    internal fun askRecognized(text: String, captureId: Long, input: WatchInput) {
+        if (ownsTalkCapture(captureId) && input.order == inputOrder) ask(text, audio = null, audioType = null, recognized = true, input = input)
+    }
+
+    internal fun askRecorded(audio: ByteArray, audioType: String, captureId: Long) {
+        if (ownsTalkCapture(captureId) && audio.isNotEmpty()) ask(null, audio, audioType, recognized = false)
+    }
+
+    private fun ask(text: String?, audio: ByteArray?, audioType: String?, recognized: Boolean,
+                    input: WatchInput = snapshotTalkInput()) {
+        val spoken = recognized || audio != null
+        if (text.isNullOrBlank() && !spoken) return
+        capture = null
+        val originNode = phoneNode
+        val originalStamp = input.takeUnless { it.phoneEpoch.isBlank() }
+        if (spoken) {
+            forgetLate()
+            speech.stop()
+        } else {
+            lateOrigin = null
+            speech.textInput()
+            // Not dependent on the typed request arriving or succeeding. The matching ask also carries this input.
+            if (originalStamp != null && originNode != null) sendLateControl(originNode, WearPaths.TEXT_INPUT, WearJson.encode(originalStamp))
+        }
         dismissCall()
         val id = UUID.randomUUID().toString()
         val chat = store.chat.value
-        val ask = WatchAsk(id, text.orEmpty().trim(), chat.id, speak = store.speak.value && speech.canPlay(), audioType = audioType, botProfile = chat.botProfile, scope = chat.scope)
+        val ask = WatchAsk(id, text.orEmpty().trim(), chat.id, speak = store.speak.value && speech.canPlay(), audioType = audioType,
+            botProfile = chat.botProfile, scope = chat.scope, recognizedSpeech = recognized)
+        val route = speech.lateRoute()
+        if (spoken && ask.speak && originalStamp != null && route != null && originNode != null && chat.scope != null) {
+            lateOrigin = LateWatchOrigin(originNode, id, chat.scope, route)
+        }
         _turn.value = WatchTurn(id, text?.trim(), ReplyUpdate(id, if (audio != null) ReplyPhase.Transcribing else ReplyPhase.Sending, chatId = chat.id, title = chat.title))
         if (chat.botProfile != null && !botChats) return fail(id, say(R.string.wear_update_for_bots))
         val generation = _profileReset.value
         askJob?.cancel()
         askJob = scope.launch(main) {
             if (!synchronizeProfile()) return@launch fail(id, notConnected)
-            if (generation != _profileReset.value || _turn.value?.askId != id) return@launch
+            fun stillThisInput() = generation == _profileReset.value && profileChecked && _turn.value?.askId == id && input.order == inputOrder
+            if (!stillThisInput()) return@launch
             if (chat.scope != null && !profileSync) return@launch fail(id, say(R.string.wear_update_for_profiles))
+            // The refreshed status can authorize ordinary transport on a new link, not late speech for an old Send.
+            // Freeze the complete frame before the channel opens; no retry or refresh can rebind these bytes.
+            val confirmed = lateEpoch
+            val confirmedLink = confirmed?.substringAfterLast(':')
+            if (originalStamp?.phoneEpoch?.substringAfterLast(':') != confirmedLink && lateOrigin?.askId == id) forgetLate()
+            val packet = ask.copy(input = confirmed?.let { input.copy(dispatchEpoch = it) })
+            fun canSend() = stillThisInput() && lateEpoch?.substringAfterLast(':') == confirmedLink
             val bot = chat.botProfile != null
-            val sent = if (audio != null) stream(WearPaths.recordingPath(id, bot), RecordedAsk.write(ask, audio)) { generation == _profileReset.value && profileChecked && _turn.value?.askId == id }
-                else send(if (bot) WearPaths.BOT_ASK else WearPaths.ASK, WearJson.encode(ask)) { generation == _profileReset.value && profileChecked && _turn.value?.askId == id }
+            val sent = if (audio != null) stream(WearPaths.recordingPath(id, bot), RecordedAsk.write(packet, audio), ::canSend)
+                else send(if (bot) WearPaths.BOT_ASK else WearPaths.ASK, WearJson.encode(packet), ::canSend)
             if (sent != null) fail(id, sent)
         }
         watchdog?.cancel()
@@ -362,6 +463,7 @@ class WatchLink(
      * may still be making them, so it stops (and lets its connection go).
      */
     fun quiet() {
+        forgetLate()
         speech.stop()
         val now = _turn.value ?: return
         silenced = now.askId
@@ -602,6 +704,8 @@ class WatchLink(
     fun newChat() {
         clearHistory()
         cancelDefault()
+        capture = null
+        forgetLate()
         speech.stop()
         // A call talks in its chat: another one hangs it up.
         endCall()
@@ -615,6 +719,8 @@ class WatchLink(
     fun pickChat(chat: WatchChat) {
         clearHistory()
         cancelDefault()
+        capture = null
+        forgetLate()
         speech.stop()
         if (chat.id != store.chat.value.id || store.chat.value.botProfile != null || _chats.value?.scope != store.chat.value.scope) endCall()
         dismissCall()
@@ -627,6 +733,8 @@ class WatchLink(
     fun pickBot(bot: WatchBot) {
         clearHistory()
         cancelDefault()
+        capture = null
+        forgetLate()
         speech.stop()
         if (bot.profile != store.chat.value.botProfile || _chats.value?.scope?.copy(profile = bot.profile) != store.chat.value.scope) endCall()
         dismissCall()
@@ -664,6 +772,8 @@ class WatchLink(
                 if (phoneNode != sourceNode) {
                     phoneNode = sourceNode
                     profileChecked = false
+                    lateEpoch = null
+                    forgetLate()
                     clearHistory()
                     HeraldWatch.of(context).callDisplay.bindPhone(sourceNode)
                 }
@@ -672,6 +782,8 @@ class WatchLink(
                 WearPaths.PROFILE_CHANGED -> {
                     clearHistory()
                     profileChecked = false
+                    lateEpoch = null
+                    forgetLate()
                     statusRequest?.second?.complete(false)
                     statusRequest = null
                     synchronizeProfile()
@@ -712,6 +824,8 @@ class WatchLink(
                     val valid = status.signedIn && (!profileSync || status.activeScope != null)
                     if (valid && (store.phoneNode != phoneNode || store.phoneScope != status.activeScope)) resetProfile(status.activeScope)
                     else if (!valid && (store.phoneScope != null || store.chat.value.id != null || store.chat.value.botProfile != null || store.chat.value.scope != null || _chats.value != null)) resetProfile(null)
+                    if (lateEpoch?.substringAfterLast(':') != status.lateEpoch?.substringAfterLast(':')) forgetLate()
+                    lateEpoch = status.lateEpoch.takeIf { valid && sourceNode != null }
                     profileChecked = valid
                     botChats = status.botChats
                     historySupported = status.history
@@ -730,6 +844,25 @@ class WatchLink(
                         refreshPhone()
                     }
                 }
+            }
+        }
+    }
+
+    /** This does not update a turn, change its selected chat or invoke local TTS on refusal. */
+    internal fun onLateSpeech(bytes: ByteArray, sourceNode: String) {
+        val (clip, audio) = LateWatchClip.read(bytes) ?: return
+        scope.launch(main) {
+            val origin = lateOrigin ?: return@launch
+            fun current(): Boolean = lateOrigin === origin && profileChecked && lateEpoch != null &&
+                capture == null && _call.value?.active != true && store.speak.value &&
+                origin.matches(sourceNode, phoneNode, clip, store.chat.value, _turn.value)
+            if (!current()) return@launch
+            speech.lateClip("late:${clip.askId}:${clip.report}", clip.index, clip.count, clip.mimeType, audio, origin.route, scope, ::current) {
+                withTimeoutOrNull(5_000) {
+                    if (phoneNow() != origin.node || !current()) return@withTimeoutOrNull false
+                    messages.sendRequest(origin.node, WearPaths.LATE_SPEECH_START, WearJson.encode(clip)).await()
+                        .contentEquals(byteArrayOf(1))
+                } == true
             }
         }
     }
@@ -761,17 +894,23 @@ class WatchLink(
         matchHistorySelection()
         store.setStats(update.model, update.contextPercent)
         if (update.phase == ReplyPhase.Done) {
+            val allowSpeech = update.askId != silenced && store.speak.value
+            when (update.speech) {
+                ReplySpeech.Coming -> if (allowSpeech) speech.reserveImmediate(update.askId)
+                ReplySpeech.Off -> speech.noImmediate(update.askId)
+                ReplySpeech.Unavailable -> if (allowSpeech && update.text.isNotBlank()) {
+                    speech.say(update.askId, spokenText(update.text))
+                } else speech.noImmediate(update.askId)
+            }
             if (update.text.isNotBlank()) {
                 store.lastReply = update.text
                 TileService.getUpdater(context).requestUpdate(AskTileService::class.java)
-            }
-            if (update.speech == ReplySpeech.Unavailable && update.askId != silenced && store.speak.value && update.text.isNotBlank()) {
-                if (_turn.value?.askId == update.askId) speech.say(update.askId, spokenText(update.text))
             }
         }
     }
 
     private fun fail(askId: String, message: String) {
+        if (lateOrigin?.askId == askId) forgetLate()
         _turn.update { now ->
             if (now == null || now.askId != askId || !now.running) now else now.copy(update = now.update.copy(phase = ReplyPhase.Failed, error = message, activity = null))
         }
@@ -808,7 +947,12 @@ class WatchLink(
                 _phone.value = PhoneState.NotConnected
                 return notConnected
             }
-            if (path != WearPaths.STATUS && phoneNode != null && phoneNode != node.id) { profileChecked = false; return say(R.string.wear_phone_changed) }
+            if (phoneNode != null && phoneNode != node.id) {
+                profileChecked = false
+                lateEpoch = null
+                forgetLate()
+                if (path != WearPaths.STATUS) return say(R.string.wear_phone_changed)
+            }
             phoneNode = node.id
             HeraldWatch.of(context).callDisplay.bindPhone(node.id)
             block(node.id)

@@ -11,5 +11,7 @@ class RoutingOutbox(private val wear: WatchOutbox, private val pebble: PebbleOut
     override suspend fun stream(node: String, path: String, data: ByteArray): Boolean =
         outboxFor(node).stream(node, path, data)
 
+    override suspend fun watchReachable(node: String): Boolean = !PebbleOutbox.isPebble(node) && wear.watchReachable(node)
+
     private fun outboxFor(node: String): WatchOutbox = if (PebbleOutbox.isPebble(node)) pebble else wear
 }

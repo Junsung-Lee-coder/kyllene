@@ -94,5 +94,5 @@
     <string name="voice_error_headset_mic_unavailable">Le micro de vos écouteurs ne peut pas être utilisé ici : c'est le micro du téléphone qui écoute.</string>
     <!-- Fork: background results read aloud -->
     <string name="settings_read_background_results">Lire à voix haute les résultats en arrière-plan</string>
-    <string name="settings_read_background_results_detail">Quand votre dernière demande a été envoyée avec « Parler » sur ce téléphone, les résultats qui arrivent ensuite d'eux-mêmes dans sa discussion, comme un rappel, sont lus une fois sur le téléphone ou les écouteurs qui liraient une réponse. Un texte envoyé dans n'importe quelle discussion les garde silencieux jusqu'à ce que vous utilisiez à nouveau « Parler ».</string>
+    <string name="settings_read_background_results_detail">Si votre dernière demande a été envoyée avec « Parler » sur votre téléphone ou votre montre, les résultats qui arrivent ensuite dans cette discussion, comme les rappels, sont lus une fois sur cet appareil. L’option « Lire à voix haute » doit être activée sur la montre. Envoyer du texte sur l’un ou l’autre appareil empêche toute nouvelle lecture jusqu’à ce que vous utilisiez de nouveau « Parler ».</string>
 </resources>

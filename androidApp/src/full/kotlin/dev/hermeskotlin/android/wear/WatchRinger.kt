@@ -76,6 +76,7 @@ class WatchRinger(
 
     private fun found(nodes: Set<String>) {
         advertised = nodes
+        relay.lateWatches(nodes)
         // Known ahead, since a ring decides at once whether the watch can take it.
         if (nodes.isNotEmpty()) relay.checkLiveVoice()
     }

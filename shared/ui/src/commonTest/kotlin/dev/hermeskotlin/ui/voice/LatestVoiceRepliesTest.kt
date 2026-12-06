@@ -1,5 +1,6 @@
 package dev.hermeskotlin.ui.voice
 
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import dev.hermeskotlin.core.auth.PersistentCookiesStorage
 import dev.hermeskotlin.core.chat.ChatMessage
 import dev.hermeskotlin.core.chat.ChatSession
@@ -94,7 +95,7 @@ class LatestVoiceRepliesTest {
         val speech: HeldSpeech?,
     )
 
-    private var account = "acct-A"
+    private var account: String? = "acct-A"
     /** While set, the next look-up of the gateway's account says it [accountAsked] and waits for this, as a slow one does. */
     @kotlin.concurrent.Volatile private var accountGate: CompletableDeferred<Unit>? = null
     private val accountAsked = CompletableDeferred<Unit>()
@@ -120,6 +121,7 @@ class LatestVoiceRepliesTest {
                 }
                 account
             },
+            mediaBusy = VoiceMedia.busy,
             onOutcome = { outcomes.value = outcomes.value + it })
         val voice = VoiceController(
             gateway.audio, Recorder(), Player(), backgroundScope, backgroundScope, keepAlive = KeepAlive(),
@@ -347,6 +349,30 @@ class LatestVoiceRepliesTest {
         speech.release.complete(Unit)
         assertEquals(listOf(LatestVoiceReplies.Outcome.Silenced), outcome(1))
         assertEquals(0, r.readerPlayer.played.value, "a clip started after the setting went off")
+    }
+
+    @Test
+    fun anAccountThatCouldNotBeLookedUpNeverReads() = runTest {
+        // An unknown account at Talk Send cannot authorize speech, even when a later lookup succeeds.
+        account = null
+        val r = rig()
+        r.speakAndLeave()
+        r.wake("15 minutes have passed.")
+
+        assertEquals(listOf(LatestVoiceReplies.Outcome.Silenced), outcome(1))
+        assertEquals(listOf("Set."), r.gateway.speakBodies.value)
+        assertEquals(0, r.readerPlayer.played.value)
+
+        account = "acct-A"
+        r.wake("The build finished.")
+        assertEquals(LatestVoiceReplies.Outcome.Silenced, outcome(2)[1])
+        assertEquals(listOf("Set."), r.gateway.speakBodies.value)
+
+        outcomes.value = emptyList()
+        talkIn(r, "Done.")
+        r.wake("Your download is ready.")
+        assertEquals(listOf(LatestVoiceReplies.Outcome.Phone), outcome(1))
+        assertEquals("Your download is ready.", r.gateway.speakBodies.value.last())
     }
 
     @Test

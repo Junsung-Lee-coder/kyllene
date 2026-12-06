@@ -69,7 +69,7 @@ import dev.hermeskotlin.core.voice.VoiceRecorder
 import dev.hermeskotlin.core.voice.DeviceDictation
 import dev.hermeskotlin.core.voice.DeviceLock
 import dev.hermeskotlin.ui.voice.VoiceController
-import dev.hermeskotlin.ui.voice.LatestVoiceReplies
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import dev.hermeskotlin.ui.voice.VoiceMode
 import dev.hermeskotlin.ui.voice.phoneVoiceMode
 import dev.hermeskotlin.ui.isDesktop

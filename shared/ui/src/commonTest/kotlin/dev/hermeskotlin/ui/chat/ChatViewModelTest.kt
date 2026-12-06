@@ -1,6 +1,6 @@
 package dev.hermeskotlin.ui.chat
 
-import dev.hermeskotlin.ui.voice.LatestVoiceReplies
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import dev.hermeskotlin.core.chat.InputRequest
 import dev.hermeskotlin.core.chat.InputAnswers
 import dev.hermeskotlin.core.chat.ApprovalChoice

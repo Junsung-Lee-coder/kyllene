@@ -113,10 +113,13 @@ data class AppSettings(
      */
     val phoneLive: Boolean = false,
     /**
-     * Fork: while the latest input (anywhere) was a Talk request on the phone, later finals that come on their own in its
-     * chat (a wake's final, a scheduled job's note) are read aloud once each on the phone. Off until turned on.
+     * Fork: while the latest input was a Talk request, later finals in its chat (a wake's final, a scheduled job's note)
+     * are read aloud once each on the originating phone or paired watch. Off until turned on.
      */
     val readBackgroundCompletions: Boolean = false,
+    // In-memory authority, never serialized. A rapid off/on still revokes older Watch asks.
+    @kotlinx.serialization.Transient
+    internal val readBackgroundRevision: Long = 0,
     /** What tapping Send does while a reply is running; a long press on Send picks another for one message. */
     val runningSend: RunningSend = RunningSend.Steer,
     /**
@@ -279,7 +282,12 @@ class SettingsStore(private val store: KeyValueStore, private val scope: Corouti
     }
 
     fun update(transform: (AppSettings) -> AppSettings) {
-        val next = _settings.updateAndGet { transform(it ?: AppSettings()) } ?: return
+        val next = _settings.updateAndGet {
+            val previous = it ?: AppSettings()
+            val changed = transform(previous)
+            changed.copy(readBackgroundRevision = previous.readBackgroundRevision +
+                if (changed.readBackgroundCompletions == previous.readBackgroundCompletions) 0 else 1)
+        } ?: return
         scope.launch {
             writes.withLock {
                 // Only the newest value matters if several writes queue up.

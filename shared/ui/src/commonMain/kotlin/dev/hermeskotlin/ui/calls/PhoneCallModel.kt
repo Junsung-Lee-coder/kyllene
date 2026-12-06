@@ -1,6 +1,6 @@
 package dev.hermeskotlin.ui.calls
 
-import dev.hermeskotlin.ui.voice.LatestVoiceReplies
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import dev.hermeskotlin.core.voice.LiveTranscripts
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope

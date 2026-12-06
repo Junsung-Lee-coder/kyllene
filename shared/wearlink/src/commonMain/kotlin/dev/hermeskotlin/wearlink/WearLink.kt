@@ -78,6 +78,10 @@ object WearPaths {
     private const val RECORDING = "/herald/recording/"
     private const val BOT_RECORDING = "/herald/bot/recording/"
     private const val SPEECH = "/herald/speech/"
+    /** Separate from immediate replies: old watches do not open this channel. */
+    const val LATE_SPEECH = "/herald/late-speech"
+    const val LATE_SPEECH_START = "/herald/late-speech/start"
+    const val TEXT_INPUT = "/herald/text-input"
 
     /**
      * Watch → phone channel: a spoken ask, for the gateway to transcribe. Its stream is a [RecordedAsk]: the
@@ -153,25 +157,68 @@ data class WatchAsk(
     /** A bot's permanent conversation, resolved by the phone rather than a possibly stale stored id. */
     val botProfile: String? = null,
     val scope: WatchScope? = null,
+    val input: WatchInput? = null,
+    /** Only the Watch OS recognizer sets this. Unmarked strings are text. */
+    val recognizedSpeech: Boolean = false,
+)
+
+@Serializable
+data class WatchInput(
+    /** The Phone stamp observed at the original Send; never refreshed to authorize late speech. */
+    val phoneEpoch: String,
+    val order: Long,
+    /** The link confirmed when arming ordinary transport. An already built frame never gets a newer stamp. */
+    val dispatchEpoch: String? = null,
 )
 
 /** What a [WearPaths.recordingPath] channel carries: the ask's length (4 bytes, big-endian), the ask, then the audio. */
 object RecordedAsk {
     fun write(ask: WatchAsk, audio: ByteArray): ByteArray {
-        val header = WearJson.encode(ask)
-        val size = header.size
-        return byteArrayOf((size ushr 24).toByte(), (size ushr 16).toByte(), (size ushr 8).toByte(), size.toByte()) + header + audio
+        return packAudio(WearJson.encode(ask), audio)
     }
 
     /** The ask and its audio; null when [bytes] aren't one. */
     fun read(bytes: ByteArray): Pair<WatchAsk, ByteArray>? {
-        if (bytes.size < 4) return null
-        val size = (bytes[0].toInt() and 0xFF shl 24) or (bytes[1].toInt() and 0xFF shl 16) or
-            (bytes[2].toInt() and 0xFF shl 8) or (bytes[3].toInt() and 0xFF)
-        if (size <= 0 || size > bytes.size - 4) return null
-        val ask = WearJson.decode<WatchAsk>(bytes.copyOfRange(4, 4 + size)) ?: return null
-        return ask to bytes.copyOfRange(4 + size, bytes.size)
+        return unpackAudio<WatchAsk>(bytes)
     }
+}
+
+/** A clip of a later result, not an ordinary reply. The originating ask and stored conversation must still match. */
+@Serializable
+data class LateWatchClip(
+    val askId: String,
+    val scope: WatchScope,
+    val chatId: String,
+    val report: Long,
+    val index: Int,
+    val count: Int,
+    val mimeType: String,
+) {
+    fun write(audio: ByteArray): ByteArray = packAudio(WearJson.encode(this), audio)
+
+    companion object {
+        const val MAX_BYTES = 2 * 1024 * 1024
+        const val MAX_CLIPS = 32
+
+        fun read(bytes: ByteArray): Pair<LateWatchClip, ByteArray>? =
+            if (bytes.size > MAX_BYTES) null else unpackAudio<LateWatchClip>(bytes, 4096)?.takeIf { (clip, audio) ->
+                clip.report > 0 && clip.count in 1..MAX_CLIPS && clip.index in 0 until clip.count && audio.isNotEmpty()
+            }
+    }
+}
+
+private fun packAudio(header: ByteArray, audio: ByteArray): ByteArray {
+    val size = header.size
+    return byteArrayOf((size ushr 24).toByte(), (size ushr 16).toByte(), (size ushr 8).toByte(), size.toByte()) + header + audio
+}
+
+private inline fun <reified T> unpackAudio(bytes: ByteArray, maxHeader: Int = Int.MAX_VALUE): Pair<T, ByteArray>? {
+    if (bytes.size < 4) return null
+    val size = (bytes[0].toInt() and 0xFF shl 24) or (bytes[1].toInt() and 0xFF shl 16) or
+        (bytes[2].toInt() and 0xFF shl 8) or (bytes[3].toInt() and 0xFF)
+    if (size !in 1..minOf(bytes.size - 4, maxHeader)) return null
+    val header = WearJson.decode<T>(bytes.copyOfRange(4, 4 + size)) ?: return null
+    return header to bytes.copyOfRange(4 + size, bytes.size)
 }
 
 /** Stop the turn the ask [askId] started. */
@@ -297,6 +344,8 @@ data class PhoneStatus(
     val profileSync: Boolean = false,
     val scope: WatchScope? = null,
     val accent: WatchAccent? = null,
+    /** Process and Phone input revision, echoed from the Watch's send intent, not refreshed as its upload waits. */
+    val lateEpoch: String? = null,
 )
 
 /*

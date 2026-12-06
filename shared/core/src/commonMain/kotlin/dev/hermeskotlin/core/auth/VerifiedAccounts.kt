@@ -32,20 +32,29 @@ class VerifiedAccounts(
     private val lock = Mutex()
     private var known: Known? = null
 
-    private fun liveClient(): JsonRpcClient? = (connection.state.value as? ConnectionState.Connected)?.client
+    private fun liveClient(gateway: GatewayUrl): JsonRpcClient? =
+        (connection.state.value as? ConnectionState.Connected)?.takeIf { it.gateway == gateway }?.client
 
     /** The account [gateway]'s session is now, asked of the gateway for this socket once; null when it can't say. */
     suspend fun owner(gateway: GatewayUrl): String? = verified(gateway)?.owner
+
+    /** Deferred Watch playout rechecks the account itself rather than trusting the socket's cached answer. */
+    suspend fun freshOwner(gateway: GatewayUrl): String? = verify(gateway, useCache = false)?.owner
 
     /**
      * The account [gateway]'s session is now and the sign-in it's for, asked of the gateway once per socket and
      * sign-in, while nobody signs in or out; null when it can't say.
      */
-    suspend fun verified(gateway: GatewayUrl): Verified? {
-        val client = liveClient() ?: return null
+    suspend fun verified(gateway: GatewayUrl): Verified? = verify(gateway, useCache = true)
+
+    private suspend fun verify(gateway: GatewayUrl, useCache: Boolean): Verified? {
+        val client = liveClient(gateway) ?: return null
         return SignInGate.holding { epoch ->
-            val cached = lock.withLock { known?.takeIf { it.gateway == gateway && it.client === client && it.epoch == epoch }?.owner }
-            if (cached != null) return@holding Verified(cached, epoch)
+            if (liveClient(gateway) !== client) return@holding null
+            if (useCache) {
+                val cached = lock.withLock { known?.takeIf { it.gateway == gateway && it.client === client && it.epoch == epoch }?.owner }
+                if (cached != null) return@holding Verified(cached, epoch)
+            }
             val user = try {
                 (me(gateway) as? ApiResult.Success)?.value
             } catch (e: CancellationException) {
@@ -55,8 +64,8 @@ class VerifiedAccounts(
             }
             val owner = key(user) ?: return@holding null
             // Answered on another socket than it was asked on: not this one's answer.
-            if (liveClient() !== client) return@holding null
-            lock.withLock { known = Known(gateway, client, epoch, owner) }
+            if (liveClient(gateway) !== client) return@holding null
+            if (useCache) lock.withLock { known = Known(gateway, client, epoch, owner) }
             Verified(owner, epoch)
         }
     }

@@ -94,5 +94,5 @@
     <string name="voice_error_headset_mic_unavailable">Das Mikrofon deiner Kopfhörer kann hier nicht verwendet werden, deshalb hört das Mikrofon des Telefons zu.</string>
     <!-- Fork: background results read aloud -->
     <string name="settings_read_background_results">Hintergrundergebnisse vorlesen</string>
-    <string name="settings_read_background_results_detail">Wenn deine letzte Anfrage mit „Sprechen“ auf diesem Handy gesendet wurde, werden später von selbst in ihrem Chat eintreffende Ergebnisse, etwa eine Erinnerung, einmal auf dem Handy oder den Kopfhörern vorgelesen, die auch eine Antwort vorlesen würden. Text, den du in irgendeinem Chat sendest, hält sie stumm, bis du wieder „Sprechen“ verwendest.</string>
+    <string name="settings_read_background_results_detail">Wenn du deine letzte Anfrage mit „Sprechen“ auf deinem Handy oder deiner Uhr gesendet hast, werden spätere Ergebnisse in diesem Chat, etwa Erinnerungen, einmal auf diesem Gerät vorgelesen. Auf der Uhr muss „Vorlesen“ eingeschaltet sein. Wenn du auf einem der Geräte Text sendest, werden keine weiteren Ergebnisse vorgelesen, bis du wieder „Sprechen“ verwendest.</string>
 </resources>

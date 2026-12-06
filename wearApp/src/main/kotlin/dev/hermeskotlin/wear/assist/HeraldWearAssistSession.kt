@@ -169,9 +169,14 @@ class HeraldWearAssistSession(context: Context) :
                 listening.value = Listening(error = WatchLink.NO_HERALD)
                 return@launch
             }
-            recordAsk(listening, app.link.profileReset.value, { app.link.profileReset.value }, recorder::record) { audio ->
-                showsLast.value = true
-                app.link.ask(null, audio, WatchRecorder.MIME_TYPE)
+            val capture = app.link.beginTalkCapture()
+            try {
+                recordAsk(listening, app.link.profileReset.value, { app.link.profileReset.value }, recorder::record) { audio ->
+                    showsLast.value = true
+                    app.link.askRecorded(audio, WatchRecorder.MIME_TYPE, capture)
+                }
+            } finally {
+                app.link.endTalkCapture(capture)
             }
         }
     }

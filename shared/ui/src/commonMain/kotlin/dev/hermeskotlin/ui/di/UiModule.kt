@@ -2,7 +2,8 @@ package dev.hermeskotlin.ui.di
 
 import dev.hermeskotlin.core.auth.VerifiedAccounts
 import dev.hermeskotlin.core.settings.SettingsStore
-import dev.hermeskotlin.ui.voice.LatestVoiceReplies
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
+import dev.hermeskotlin.ui.voice.VoiceMedia
 import dev.hermeskotlin.core.di.coreModule
 import dev.hermeskotlin.core.di.platformModule
 import dev.hermeskotlin.core.voice.DeviceLock
@@ -91,6 +92,8 @@ val uiModule = module {
             get(), get(), get(),
             enabled = { settings.value?.readBackgroundCompletions == true },
             account = { accounts.owner(it) },
+            mediaBusy = VoiceMedia.busy,
+            watchAccount = accounts::freshOwner,
         )
     }
     viewModelOf(::SettingsViewModel)

@@ -51,13 +51,31 @@ class MainActivity : ComponentActivity() {
     private var callPermissionPending = false
     private var inputGeneration: Long? = null
     private var recognitionGeneration: Long? = null
+    private var recognitionCapture: Long? = null
     private var callGeneration: Long? = null
 
     private val recognize = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val said = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim()
         val generation = recognitionGeneration
+        val capture = recognitionCapture
         recognitionGeneration = null
-        if (!said.isNullOrEmpty()) completeInput(generation) { app.link.ask(said) }
+        recognitionCapture = null
+        if (capture != null) {
+            if (result.resultCode != RESULT_OK || said.isNullOrEmpty()) app.link.endTalkCapture(capture)
+            else {
+                // A result from an already superseded recognizer must not even advance the current Send ordinal.
+                val input = app.link.snapshotRecognizedInput(capture) ?: return@registerForActivityResult
+                lifecycleScope.launch {
+                    try {
+                        if (app.link.ownsTalkCapture(capture) && ready() && generation == app.link.profileReset.value) {
+                            app.link.askRecognized(said, capture, input)
+                        }
+                    } finally {
+                        app.link.endTalkCapture(capture)
+                    }
+                }
+            }
+        }
     }
 
     private val microphone = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -258,11 +276,14 @@ class MainActivity : ComponentActivity() {
         if (intent.resolveActivity(packageManager) != null) {
             try {
                 recognitionGeneration = app.link.profileReset.value
+                recognitionCapture = app.link.beginTalkCapture()
                 recognize.launch(intent)
                 return
             } catch (_: ActivityNotFoundException) {
                 // Listed but gone: record instead.
                 recognitionGeneration = null
+                recognitionCapture?.let(app.link::endTalkCapture)
+                recognitionCapture = null
             }
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
@@ -278,8 +299,13 @@ class MainActivity : ComponentActivity() {
         val generation = app.link.profileReset.value
         listening.value = Listening(recording = true)
         recordingJob = lifecycleScope.launch {
-            recordAsk(listening, generation, { app.link.profileReset.value }, recorder::record) { audio ->
-                app.link.ask(null, audio, WatchRecorder.MIME_TYPE)
+            val capture = app.link.beginTalkCapture()
+            try {
+                recordAsk(listening, generation, { app.link.profileReset.value }, recorder::record) { audio ->
+                    app.link.askRecorded(audio, WatchRecorder.MIME_TYPE, capture)
+                }
+            } finally {
+                app.link.endTalkCapture(capture)
             }
         }
     }

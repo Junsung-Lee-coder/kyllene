@@ -1,5 +1,7 @@
 package dev.hermeskotlin.android.wear
 
+import com.google.android.gms.tasks.Task
+import com.google.android.gms.tasks.TaskCompletionSource
 import com.google.android.gms.wearable.ChannelClient
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.Wearable
@@ -13,6 +15,8 @@ import dev.hermeskotlin.ui.voice.watchAccent
 import dev.hermeskotlin.wearlink.CallEnd
 import dev.hermeskotlin.wearlink.CallEvents
 import dev.hermeskotlin.wearlink.HistoryRequest
+import dev.hermeskotlin.wearlink.LateWatchClip
+import dev.hermeskotlin.wearlink.WatchInput
 import dev.hermeskotlin.wearlink.ChatListRequest
 import dev.hermeskotlin.wearlink.CallStart
 import dev.hermeskotlin.wearlink.RecordedAsk
@@ -31,6 +35,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.koin.android.ext.android.inject
 import java.io.ByteArrayOutputStream
 
@@ -59,7 +64,12 @@ class WearBridgeService : WearableListenerService() {
                 relay.ask(node, it)
                 keepUp()
             }
-            WearPaths.STOP -> WearJson.decode<WatchStop>(event.data)?.let { relay.stop(it.askId) }
+            WearPaths.STOP -> WearJson.decode<WatchStop>(event.data)?.let {
+                relay.retireLateSpeech(node, it.askId)
+                relay.stop(it.askId)
+            }
+            WearPaths.TEXT_INPUT -> WearJson.decode<WatchInput>(event.data)?.let { relay.textInput(node, it) }
+            WearPaths.LATE_SPEECH -> WearJson.decode<WatchStop>(event.data)?.let { relay.retireLateSpeech(node, it.askId) }
             WearPaths.DEFAULT_CALL -> WearJson.decode<String>(event.data)?.let { relay.defaultCall(node, it); keepUp() }
             WearPaths.CALL_START, WearPaths.BOT_CALL_START, WearPaths.DEFAULT_CALL_START -> WearJson.decode<CallStart>(event.data)?.let {
                 if (event.path == WearPaths.BOT_CALL_START && it.botProfile.isNullOrBlank()) return
@@ -89,6 +99,24 @@ class WearBridgeService : WearableListenerService() {
      */
     private fun keepUp() {
         runBlocking(Dispatchers.Main.immediate) { notifier.startServiceNow() }
+    }
+
+    override fun onRequest(nodeId: String, path: String, request: ByteArray): Task<ByteArray>? {
+        if (path != WearPaths.LATE_SPEECH_START) return super.onRequest(nodeId, path, request)
+        val reply = TaskCompletionSource<ByteArray>()
+        scope.launch {
+            var allowed = false
+            try {
+                allowed = request.size <= 4096 && (withTimeoutOrNull(4_000) {
+                    WearJson.decode<LateWatchClip>(request)?.let { relay.allowLateSpeech(nodeId, it) } == true
+                } == true)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) {
+                // Unknown current authority is a refusal, not local speech or a stalled RPC.
+            } finally {
+                reply.setResult(byteArrayOf(if (allowed) 1 else 0))
+            }
+        }
+        return reply.task
     }
 
     override fun onChannelOpened(channel: ChannelClient.Channel) {

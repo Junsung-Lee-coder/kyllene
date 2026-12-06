@@ -1,6 +1,6 @@
 package dev.hermeskotlin.android.notify
 
-import dev.hermeskotlin.ui.voice.LatestVoiceReplies
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent

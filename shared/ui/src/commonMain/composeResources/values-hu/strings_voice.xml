@@ -94,5 +94,5 @@
     <string name="voice_error_headset_mic_unavailable">A fülhallgató mikrofonja itt nem használható, ezért a telefon mikrofonja figyel.</string>
     <!-- Fork: background results read aloud -->
     <string name="settings_read_background_results">Háttéreredmények felolvasása</string>
-    <string name="settings_read_background_results_detail">Ha a legutóbbi kérésedet ezen a telefonon a „Beszéd” gombbal küldted, a csevegésébe később maguktól érkező eredményeket, például egy emlékeztetőt, egyszer felolvassa az a telefon vagy fülhallgató, amely egy választ is felolvasna. Bármelyik csevegésben küldött szöveg elnémítja őket, amíg újra a „Beszéd” gombot nem használod.</string>
+    <string name="settings_read_background_results_detail">Ha a legutóbbi kérésedet a „Beszéd” gombbal küldted a telefonodon vagy az órádon, az adott csevegésbe később érkező eredmények, például az emlékeztetők, egyszer megszólalnak azon az eszközön. Az órán ehhez kapcsold be a „Felolvasás” beállítást. Ha bármelyik eszközön szöveget küldesz, az új felolvasások szünetelnek, amíg újra a „Beszéd” gombot használod.</string>
 </resources>

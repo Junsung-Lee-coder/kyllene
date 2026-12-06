@@ -23,6 +23,9 @@ import dev.hermeskotlin.core.settings.CallTarget
 import dev.hermeskotlin.wearlink.DefaultCallTarget
 import dev.hermeskotlin.core.sessions.SessionsApi
 import dev.hermeskotlin.core.voice.AudioApi
+import dev.hermeskotlin.core.voice.LatestVoiceReplies
+import dev.hermeskotlin.wearlink.LateWatchClip
+import dev.hermeskotlin.wearlink.WatchInput
 import dev.hermeskotlin.core.voice.hasWordsToSay
 import dev.hermeskotlin.core.voice.speakableText
 import dev.hermeskotlin.core.voice.speechChunks
@@ -44,7 +47,9 @@ import dev.hermeskotlin.wearlink.WearPaths
 import dev.hermeskotlin.wearlink.clipForWatch
 import dev.hermeskotlin.wearlink.MAX_WATCH_HISTORY_BYTES
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -82,6 +87,9 @@ interface WatchOutbox {
 
     /** Sends [data] on a channel at [path] to [node], for what's too large for a message; false when it didn't go. */
     suspend fun stream(node: String, path: String, data: ByteArray): Boolean
+
+    /** Late speech requires a reachable Wear OS companion, not a guessed or remembered node. */
+    suspend fun watchReachable(node: String): Boolean = false
 }
 
 /**
@@ -109,7 +117,8 @@ class WatchRelay(
     private val botChats: BotChats,
     private val settings: SettingsStore,
     private val words: WatchCallWords = WatchCallWords.English,
-    /** A watch's ask is being sent: the latest input on the phone now (what reads later finals stops for it). */
+    private val latestReplies: LatestVoiceReplies? = null,
+    /** An older caller can still disarm later readings without following its asks. */
     private val inputTaken: () -> Unit = {},
 ) {
     private val scope = CoroutineScope(appScope.coroutineContext + SupervisorJob(appScope.coroutineContext[Job]))
@@ -166,6 +175,65 @@ class WatchRelay(
     private var heldChat: String? = null
     private var releaseLater: Job? = null
 
+    /** A proof carried by the in-flight turn, even before the stored chat can be followed. Not another playback slot. */
+    private class WatchAdmission(val node: String, val askId: String, val scope: WatchScope, val revision: Long,
+                                 val ticket: LatestVoiceReplies.Ticket) {
+        val retired = AtomicBoolean(false)
+        val immediateReady = CompletableDeferred<Boolean>()
+        fun retire() {
+            retired.store(true)
+            immediateReady.complete(false)
+        }
+    }
+    private val pendingLate = AtomicReference<WatchAdmission?>(null)
+
+    private fun retirePending(matches: (WatchAdmission) -> Boolean) {
+        pendingLate.load()?.takeIf(matches)?.retire()
+    }
+
+    init {
+        latestReplies?.let { latest ->
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                settings.settings.collect { prefs ->
+                    fun allowed(revision: Long) = prefs?.readBackgroundCompletions == true && prefs.readBackgroundRevision == revision
+                    retirePending { !allowed(it.revision) }
+                    latest.retireWatch { !allowed(it.settingsRevision) }
+                }
+            }
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                gateways.list.collect { list ->
+                    retirePending { it.scope.gateway != list.currentUrl }
+                    latest.retireWatch { it.scope.gateway != list.currentUrl }
+                }
+            }
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                profiles.changes.collect { gateway ->
+                    retirePending { it.scope.gateway == gateway.value }
+                    latest.retireWatch { it.scope.gateway == gateway.value }
+                }
+            }
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                connection.state.collect { link -> latest.retireWatch { link !is ConnectionState.Connected || link.gateway.value != it.scope.gateway } }
+            }
+        }
+    }
+
+    fun lateWatches(reachable: Set<String>) {
+        latestReplies?.reachableWatches(reachable)
+        retirePending { it.node !in reachable }
+    }
+
+    /** Takes a genuine text Send before the ordinary request's profile check/transport. */
+    fun textInput(node: String, input: WatchInput) { latestReplies?.watchInput(node, input, text = true) }
+
+    suspend fun allowLateSpeech(node: String, clip: LateWatchClip): Boolean =
+        latestReplies?.allowWatchStart(node, clip) == true
+
+    fun retireLateSpeech(node: String, askId: String) {
+        retirePending { it.node == node && it.askId == askId }
+        latestReplies?.retireWatch { it.node == node && it.askId == askId }
+    }
+
     /**
      * An ask is on its way (a recording still being read off its channel): busy now, while Android still lets
      * the app keep itself up, so nothing lets the connection go before [ask] or [expectedNothing].
@@ -183,19 +251,49 @@ class WatchRelay(
 
     /** A typed or transcribed ask from the watch [node]; [recording] is its audio when it was spoken. */
     fun ask(node: String, ask: WatchAsk, recording: ByteArray? = null) {
+        val latest = latestReplies
+        val input = ask.input
+        val spoken = recording?.isNotEmpty() == true || ask.recognizedSpeech && ask.text.isNotBlank()
+        val dispatch = if (input != null && latest != null) {
+            latest.takeWatchAsk(node, ask.id, input, text = !spoken) ?: return expectedNothing()
+        } else null
+        fun canTakeOver(): Boolean = dispatch == null || latest?.currentWatchAsk(dispatch, requireLink = true) == true
+        val prefs = settings.settings.value
+        val ticket = dispatch?.late
+        val owner = ask.scope
+        val pending = if (ticket != null && spoken && ask.speak && owner != null && prefs?.readBackgroundCompletions == true) {
+            WatchAdmission(node, ask.id, owner, prefs.readBackgroundRevision, ticket)
+        } else null
+        if (pending != null) pendingLate.updateAndFetch { previous ->
+            if (previous == null || previous.ticket.order < pending.ticket.order) pending else previous
+        }
         // Busy at once, before the caller returns: that is when Android still lets the app keep itself up.
         asking = true
         scope.launch {
             turnLock.withLock {
+                if (!canTakeOver()) {
+                    pendingLate.compareAndSet(pending, null)
+                    if (turn?.isActive != true) asking = false
+                    return@withLock
+                }
                 // Joined, so the old turn's last update can't land after the new one's first.
                 turn?.cancelAndJoin()
+                if (!canTakeOver()) {
+                    pendingLate.compareAndSet(pending, null)
+                    asking = false
+                    return@withLock
+                }
                 releaseLater?.cancel()
                 turnAskId = ask.id
                 asking = true
                 turn = scope.launch {
                     try {
-                        answer(node, ask, recording)
+                        answer(node, ask, recording, pending) {
+                            dispatch == null || latest?.currentWatchAsk(dispatch, requireLink = false) == true
+                        }
                     } finally {
+                        pending?.immediateReady?.complete(false)
+                        pendingLate.compareAndSet(pending, null)
                         if (turnAskId == ask.id) {
                             asking = false
                             releaseHeldChatLater()
@@ -263,7 +361,7 @@ class WatchRelay(
             val due = gateway != null && !liveVoiceFresh(gateway, profile)
             // Told at once with what's known: a gateway that's slow or out of reach (off the tailnet) would hold
             // the answer up to the request's timeout. A fresh check, when due, follows if it changed anything.
-            outbox.sendSafely(node, WearPaths.STATUS, WearJson.encode(status.copy(requestId = requestId, accent = accent)))
+            outbox.sendSafely(node, WearPaths.STATUS, WearJson.encode(status.copy(requestId = requestId, accent = accent, lateEpoch = status.lateEpoch(node))))
             if (due && gateway != null) {
                 val known = status.liveVoice
                 val on = checkLiveVoice(gateway, profile, known)
@@ -272,7 +370,7 @@ class WatchRelay(
                 val (now, nowGateway) = currentStatus(botProfile, owner)
                 val nowProfile = if (owner != null && owner.gateway == gateway.value) owner.profile else botProfile ?: profiles.get(gateway)
                 if (on != known && nowGateway == gateway && nowProfile == profile && (now.liveVoice == null || now.liveVoice == on)) {
-                    outbox.sendSafely(node, WearPaths.STATUS, WearJson.encode(now.copy(liveVoice = on, requestId = requestId)))
+                    outbox.sendSafely(node, WearPaths.STATUS, WearJson.encode(now.copy(liveVoice = on, requestId = requestId, lateEpoch = now.lateEpoch(node))))
                 }
             }
         }
@@ -301,6 +399,8 @@ class WatchRelay(
             activeScope = gateway?.let { WatchScope(it.value, profiles.get(it)) },
             scope = gateway?.let { WatchScope(it.value, profile) }) to gateway
     }
+
+    private fun PhoneStatus.lateEpoch(node: String): String? = if (signedIn) latestReplies?.phoneEpoch(node) else null
 
     /** Whether [gateway]'s live voice was asked lately: the watch asks how the phone stands often, the gateway every few minutes. */
     private fun liveVoiceFresh(gateway: GatewayUrl, profile: String?): Boolean =
@@ -557,12 +657,16 @@ class WatchRelay(
     }
 
     fun close() {
+        retirePending { true }
+        latestReplies?.retireWatch { true }
         _session.value?.let { closeSession(it) }
         heldChat?.let(host::releaseSideChat)
         scope.cancel()
     }
 
-    private suspend fun answer(node: String, ask: WatchAsk, recording: ByteArray?) {
+    private suspend fun answer(node: String, ask: WatchAsk, recording: ByteArray?, admission: WatchAdmission?,
+                               stillCurrent: () -> Boolean) {
+        if (!stillCurrent()) return
         var seq = 0
         var last = ReplyUpdate(ask.id, ReplyPhase.Sending, chatId = ask.chatId)
         suspend fun tell(update: ReplyUpdate) {
@@ -584,12 +688,32 @@ class WatchRelay(
         val profile = if (owner != null) owner.profile else botProfile ?: profiles.get(gateway)
         last = last.copy(scope = WatchScope(gateway.value, profile))
         connection.start(gateway)
+        val reader = latestReplies
+        val askScope = WatchScope(gateway.value, profile)
+        val browsing = profiles.get(gateway)
+        fun currentAdmission(pending: WatchAdmission): Boolean {
+            val prefs = settings.settings.value
+            return !pending.retired.load() && reader?.isLatest(pending.ticket) == true &&
+                prefs?.readBackgroundCompletions == true && prefs.readBackgroundRevision == pending.revision
+        }
+        // The verified owner is socket-bound. A cold connection may establish it, but a replacement socket
+        // must not acquire late authority for an ask already bound to the original account and socket.
+        val watchOwner = if (reader != null && admission != null && owner == askScope && currentAdmission(admission)) {
+            withTimeoutOrNull(LATE_ROUTE_MS) {
+                val connected = connection.state.first { it is ConnectionState.Connected && it.gateway == gateway }
+                if (!currentAdmission(admission) || !reachableWatch(node)) return@withTimeoutOrNull null
+                val account = reader.watchAccountOf(gateway) ?: return@withTimeoutOrNull null
+                if (connection.state.value === connected) connected to account else null
+            }
+        } else null
 
+        if (!stillCurrent()) return
         val storedId = if (botProfile == null) ask.chatId else try {
             if (withTimeoutOrNull(CONNECT_MS) { connection.state.first { it is ConnectionState.Connected } } == null) {
                 connection.retry()
                 return fail("Kyllene can't reach your gateway right now.")
             }
+            if (!stillCurrent()) return
             openBot(botProfile)
         } catch (e: CancellationException) {
             throw e
@@ -597,9 +721,11 @@ class WatchRelay(
             return fail(e.message ?: "Couldn't open the bot's conversation.")
         }
 
+        if (!stillCurrent()) return
         var text = ask.text.trim()
         if (recording != null) {
             tell(last.copy(phase = ReplyPhase.Transcribing))
+            if (!stillCurrent()) return
             val heard = when (val result = audio.transcribe(gateway, recording, ask.audioType ?: "audio/wav", profile)) {
                 is ApiResult.Success -> result.value.trim()
                 else -> return fail(result.errorMessage ?: "Couldn't write down what you said.")
@@ -608,6 +734,7 @@ class WatchRelay(
             text = heard
             last = last.copy(heard = heard)
         }
+        if (!stillCurrent()) return
         if (text.isEmpty()) return fail(NOTHING_HEARD)
 
         tell(last.copy(phase = ReplyPhase.Sending))
@@ -615,13 +742,32 @@ class WatchRelay(
             connection.retry()
             return fail("Kyllene can't reach your gateway right now.")
         }
+        if (!stillCurrent()) return
+        val link = connection.state.value as? ConnectionState.Connected
         val session = sessionFor(gateway, profile, storedId)
+        val recipient = if (watchOwner != null && admission != null && link === watchOwner.first) {
+            LatestVoiceReplies.WatchTarget(node, ask.id, askScope, watchOwner.second, admission.revision, current = {
+                !onCall && _session.value === session && gateways.current()?.gatewayUrl == gateway &&
+                    auth.hasStoredSession(gateway) && profiles.get(gateway) == browsing && connection.state.value === link && reachableWatch(node)
+            }, stillEligible = { currentAdmission(admission) && connection.state.value === link }, onRetire = admission::retire,
+                immediateReady = { admission.immediateReady.await() }) { clip, bytes ->
+                val packed = clip.write(bytes)
+                packed.size <= LateWatchClip.MAX_BYTES && outbox.streamSafely(node, WearPaths.LATE_SPEECH, packed)
+            }
+        } else null
         // A chat picked on the watch loads its history first; sent before it, the reply would be found among the old.
         withTimeoutOrNull(CONNECT_MS) { session.state.first { it.historyLoaded } }
+        if (!stillCurrent()) return
         storedId?.let(::holdChat)
-        inputTaken()
+        if (ask.input == null) {
+            if (reader != null) reader.otherInput() else inputTaken()
+        }
         if (!session.send(text)) return fail(session.state.value.error ?: "Couldn't send that.")
         session.state.value.storedSessionId?.let(::holdChat)
+        if (reader != null && admission != null && recipient != null) {
+            // send creates the stored chat if needed; do not arm a provisional ID or a superseded ticket.
+            withTimeoutOrNull(LATE_ROUTE_MS) { reader.follow(session, gateway, profile, admission.ticket, recipient) }
+        }
 
         // The reply as it streams, a few times a second at most: each update is a whole message to the watch.
         // Its own job, joined, so its last tell can't race the final one below for the next seq.
@@ -650,6 +796,9 @@ class WatchRelay(
 
         val state = session.state.value
         state.storedSessionId?.let(::holdChat)
+        if (reader != null && admission != null && recipient != null && state.storedSessionId != null) {
+            withTimeoutOrNull(LATE_ROUTE_MS) { reader.follow(session, gateway, profile, admission.ticket, recipient) }
+        }
         val reply = replyAfter(state)
         val done = last.copy(
             chatId = state.storedSessionId ?: last.chatId,
@@ -668,7 +817,11 @@ class WatchRelay(
         if (spoken.isNotEmpty() && !speak(node, ask.id, spoken, gateway, profile)) {
             tell(last.copy(speech = ReplySpeech.Unavailable))
         }
+        admission?.immediateReady?.complete(true)
     }
+
+    private suspend fun reachableWatch(node: String): Boolean =
+        withTimeoutOrNull(LATE_ROUTE_MS) { safely { outbox.watchReachable(node) } } == true
 
     /**
      * Voices [text] in the gateway's voice, clip by clip, each sent as soon as it's made so the first plays
@@ -743,6 +896,7 @@ class WatchRelay(
     }
 
     private fun closeSession(session: ChatSession) {
+        latestReplies?.takeIf { it.armedChat === session }?.retireWatch { true }
         session.stop()
         sessionScope?.cancel()
         sessionScope = null
@@ -753,6 +907,7 @@ class WatchRelay(
         val SIGNED_OUT = WatchCallLine.SignedOut.english
         const val NOTHING_HEARD = "I didn't catch that."
         private const val CHAT_LIST_SIZE = 15
+        private const val LATE_ROUTE_MS = 2_500L
         private const val MAX_TITLE = 80
         private const val CONNECT_MS = 10_000L
         private const val TURN_START_MS = 15_000L

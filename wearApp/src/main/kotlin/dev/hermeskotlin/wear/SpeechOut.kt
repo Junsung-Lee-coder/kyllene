@@ -5,8 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.AudioRouting
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.Handler
@@ -14,32 +16,74 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.util.Locale
+import kotlin.coroutines.resume
+
+internal data class WatchAudioRoute(val id: Int, val type: Int)
 
 /**
  * Plays a reply aloud on the watch: the gateway's voice in clips as the phone sends them, in order, or the watch's
  * own voice when the gateway couldn't make one. Main thread only.
  */
-class SpeechOut(private val context: Context) {
+class SpeechOut internal constructor(
+    private val context: Context,
+    private val selectOutput: (MediaPlayer, AudioDeviceInfo) -> Boolean = { player, device -> player.setPreferredDevice(device) },
+) {
 
     private val _speaking = MutableStateFlow(false)
     val speaking: StateFlow<Boolean> = _speaking.asStateFlow()
 
     private var askId: String? = null
-    private val clips = sortedMapOf<Int, File>()
+    private class LateStart(
+        val route: WatchAudioRoute,
+        val scope: CoroutineScope,
+        val current: () -> Boolean,
+        val permit: suspend () -> Boolean,
+    )
+
+    private class Piece(val file: File, val late: LateStart?)
+    private class Batch(val count: Int, val pieces: MutableMap<Int, Piece> = sortedMapOf())
+    private val clips = sortedMapOf<Int, Piece>()
+    private val lateQueue = linkedMapOf<String, Batch>()
+    private var latePlaying = false
+    private var sounded = false
+    private var permission: Job? = null
     private var next = 0
     private var count = 0
     private var player: MediaPlayer? = null
     private var playing: File? = null
     private val main = Handler(Looper.getMainLooper())
-    private val giveUp = Runnable { stop() }
+    private val giveUp = Runnable { clearReply(); pump() }
+    private var reservedImmediate: String? = null
+    private var seenImmediate: String? = null
+    private var fallbackAsk: String? = null
+    private val firstClipExpired = Runnable {
+        seenImmediate = reservedImmediate
+        reservedImmediate = null
+        pump()
+    }
+    private val fallbackInitExpired = Runnable {
+        pendingSay = null
+        pump()
+    }
+    private var releaseRouting: (() -> Unit)? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var pendingSay: String? = null
+    private var localTtsLast: String? = null
+    private var localTtsGeneration = 0L
 
     /**
      * The earbuds a reply was playing through are gone, mid-reply: the reply is silenced ([WatchLink.quiet]), never
@@ -75,31 +119,126 @@ class SpeechOut(private val context: Context) {
      * Whether anything would be heard: a speaker, or earbuds or a headset over Bluetooth. Many watches have
      * no speaker, and asking the gateway for a voice nobody hears only costs time.
      */
-    fun canPlay(): Boolean {
-        val audio = context.getSystemService(AudioManager::class.java) ?: return false
+    fun canPlay(): Boolean = routes().isNotEmpty()
+
+    /** Keep the originating output; if a private route disappears, do not select the speaker in its place. */
+    internal fun lateRoute(): WatchAudioRoute? {
+        val selected = routes().let { routes ->
+            routes.firstOrNull { it.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ?: routes.firstOrNull()
+        } ?: return null
+        return WatchAudioRoute(selected.id, selected.type).takeIf(::canVerifyOutput)
+    }
+
+    private val audioManager get() = context.getSystemService(AudioManager::class.java)
+    private fun outputs() = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS).orEmpty()
+
+    private fun WatchAudioRoute.matches(device: AudioDeviceInfo) = id == device.id && type == device.type
+
+    // Before API 36 Android only reports the primary route. Refuse any configuration with another possible output.
+    private fun canVerifyOutput(route: WatchAudioRoute): Boolean = if (Build.VERSION.SDK_INT >= 36) {
+        outputs().any { route.matches(it) }
+    } else {
+        outputs().singleOrNull()?.let { route.matches(it) } == true
+    }
+
+    private fun routes(): List<AudioDeviceInfo> {
         val audible = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             AUDIBLE + setOf(AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER)
         } else {
             AUDIBLE
         }
-        return audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in audible }
+        return outputs().filter { it.type in audible }
+    }
+
+    /** Done/Coming arrived before the first immediate clip or its fallback. Never reserve again for that same reply. */
+    internal fun reserveImmediate(id: String) {
+        if (seenImmediate == id || reservedImmediate == id) return
+        clearReservation()
+        reservedImmediate = id
+        main.postDelayed(firstClipExpired, CLIP_WITHIN_MS)
+    }
+
+    internal fun noImmediate(id: String) {
+        if (reservedImmediate != id) return
+        seenImmediate = id
+        clearReservation()
+        pump()
+    }
+
+    private fun clearReservation() {
+        reservedImmediate = null
+        main.removeCallbacks(firstClipExpired)
+    }
+
+    private fun claimImmediate(id: String): Boolean {
+        val hold = reservedImmediate == id
+        clearReservation()
+        seenImmediate = id
+        return hold
     }
 
     /** Clip [index] of [count] for the reply to [askId]; a clip for another ask than the one playing starts over. */
     fun clip(askId: String, index: Int, count: Int, mimeType: String, bytes: ByteArray) {
         if (askId != this.askId) {
-            stop()
+            if (claimImmediate(askId)) {
+                clearReply() // Keep the late queue while the reserved immediate pieces play.
+            } else stop()
+            seenImmediate = askId
             this.askId = askId
         }
         this.count = count
-        val file = File.createTempFile("reply-", "." + extensionOf(mimeType), context.cacheDir).apply { writeBytes(bytes) }
-        clips[index] = file
+        clips.put(index, Piece(save(mimeType, bytes), null))?.file?.delete()
         pump()
+    }
+
+    /** A later clip never replaces immediate or already sounding audio. Keep only a bounded, process-local queue. */
+    internal fun lateClip(id: String, index: Int, count: Int, mime: String, bytes: ByteArray,
+                          route: WatchAudioRoute, scope: CoroutineScope, current: () -> Boolean, permit: suspend () -> Boolean) {
+        if (!current() || lateQueue.values.sumOf { it.pieces.size } + clips.size >= 32) return
+        val pieces = if (id == askId && latePlaying) {
+            if (index < next || count != this.count || player != null && index == next) return
+            clips
+        } else {
+            val batch = lateQueue.getOrPut(id) { Batch(count) }
+            if (count != batch.count) return
+            batch.pieces
+        }
+        if (index in pieces) return
+        val file = try { save(mime, bytes) } catch (_: Exception) {
+            if (id != askId && pieces.isEmpty()) lateQueue.remove(id)
+            return
+        }
+        pieces[index] = Piece(file, LateStart(route, scope, current, permit))
+        pump()
+    }
+
+    /** Text only prevents future late starts; a clip that actually started may play to its end. */
+    internal fun textInput() {
+        clearReservation()
+        clearLateQueue()
+        if (sounded) {
+            clips.values.forEach { it.file.delete() }
+            clips.clear()
+            count = next + 1
+        } else if (localTtsLast == null) {
+            clearReply()
+        }
+    }
+
+    private fun save(mime: String, bytes: ByteArray): File {
+        val file = File.createTempFile("reply-", "." + extensionOf(mime), context.cacheDir)
+        try { file.writeBytes(bytes); return file } catch (e: Exception) { file.delete(); throw e }
     }
 
     /** Reads [text] in the watch's own voice. */
     fun say(askId: String, text: String) {
-        stop()
+        if (fallbackAsk == askId) return
+        val preserveLate = claimImmediate(askId)
+        if (preserveLate) {
+            clearReply()
+        } else stop()
+        fallbackAsk = askId
+        seenImmediate = askId
         this.askId = askId
         val engine = tts
         if (engine != null && ttsReady) {
@@ -107,28 +246,53 @@ class SpeechOut(private val context: Context) {
             return
         }
         pendingSay = text
+        if (preserveLate) main.postDelayed(fallbackInitExpired, CLIP_WITHIN_MS)
         if (engine == null) {
             tts = TextToSpeech(context) { status ->
-                ttsReady = status == TextToSpeech.SUCCESS
-                val waiting = pendingSay
-                pendingSay = null
-                if (ttsReady && waiting != null) tts?.let { speakNow(it, waiting) }
+                main.post {
+                    main.removeCallbacks(fallbackInitExpired)
+                    ttsReady = status == TextToSpeech.SUCCESS
+                    val waiting = pendingSay
+                    pendingSay = null
+                    if (ttsReady && waiting != null) tts?.let { speakNow(it, waiting) }
+                    else pump()
+                }
             }
         }
     }
 
     fun stop() {
+        clearReservation()
+        clearLateQueue()
+        clearReply()
+    }
+
+    private fun clearLateQueue() {
+        lateQueue.values.forEach { batch -> batch.pieces.values.forEach { it.file.delete() } }
+        lateQueue.clear()
+    }
+
+    private fun clearReply() {
         main.removeCallbacks(giveUp)
-        player?.release()
+        main.removeCallbacks(fallbackInitExpired)
+        permission?.cancel()
+        permission = null
+        val previousPlayer = player
         player = null
+        releaseRouting?.invoke()
+        releaseRouting = null
+        previousPlayer?.release()
         playing?.delete()
         playing = null
-        clips.values.forEach { it.delete() }
+        clips.values.forEach { it.file.delete() }
         clips.clear()
+        latePlaying = false
+        sounded = false
         next = 0
         count = 0
         askId = null
         pendingSay = null
+        localTtsLast = null
         tts?.stop()
         speakingNow(false)
     }
@@ -140,27 +304,48 @@ class SpeechOut(private val context: Context) {
     }
 
     private fun pump() {
-        if (player != null) return
+        if (reservedImmediate != null || player != null || pendingSay != null || localTtsLast != null || count == 0 && _speaking.value) return
         main.removeCallbacks(giveUp)
-        val file = clips.remove(next)
-        if (file == null) {
+        if (next >= count && lateQueue.isNotEmpty()) {
+            val batch = lateQueue.entries.first()
+            // Once promoted, the report is contiguous, just like the immediate reply's clips.
+            askId = batch.key
+            count = batch.value.count
+            next = 0
+            clips.putAll(batch.value.pieces)
+            lateQueue.remove(batch.key)
+            latePlaying = true
+        }
+        val piece = clips.remove(next)
+        if (piece == null) {
             // A clip lost on the way (or never made) would leave the reply "speaking" for good.
             if (next < count) main.postDelayed(giveUp, CLIP_WITHIN_MS)
             return
         }
-        speakingNow(true)
+        val file = piece.file
+        val late = piece.late
+        speakingNow(late == null)
+        sounded = false
         val media = MediaPlayer()
         player = media
         playing = file
         fun finished() {
+            if (player !== media) return
+            permission?.cancel()
+            permission = null
+            player = null
+            releaseRouting?.invoke()
+            releaseRouting = null
             media.release()
             file.delete()
-            if (player === media) {
-                player = null
-                playing = null
-            }
+            playing = null
+            sounded = false
             next++
-            if (next >= count) speakingNow(false) else pump()
+            if (next >= count) {
+                speakingNow(false)
+                latePlaying = false
+            }
+            pump()
         }
         try {
             media.setAudioAttributes(
@@ -172,37 +357,128 @@ class SpeechOut(private val context: Context) {
                 finished()
                 true
             }
-            media.setOnPreparedListener { it.start() }
+            media.setOnPreparedListener {
+                if (late == null) {
+                    if (player === media) {
+                        media.start()
+                        sounded = true
+                    }
+                } else {
+                    permission = late.scope.launch(Dispatchers.Main.immediate) {
+                        try {
+                            if (player !== media) return@launch
+                            val permitted = late.current() && late.permit()
+                            if (player !== media) return@launch
+                            val route = routes().firstOrNull { late.route.matches(it) }
+                            if (!permitted || !late.current() || route == null || !canVerifyOutput(late.route) ||
+                                !selectOutput(media, route) || !prepareOnRoute(media, late)
+                            ) {
+                                if (player !== media) return@launch
+                                clearReply()
+                                pump()
+                                return@launch
+                            }
+                            if (player !== media) return@launch
+                            // The player has run silently to discover its route; the audible boundary is here.
+                            if (!late.current() || routedTo(media, late.route) != true) {
+                                clearReply()
+                                pump()
+                                return@launch
+                            }
+                            sounded = true
+                            media.setVolume(1f, 1f)
+                            speakingNow(true)
+                        } catch (e: CancellationException) { throw e } catch (_: Exception) {
+                            finished()
+                        }
+                    }
+                }
+            }
             media.prepareAsync()
         } catch (_: Exception) {
             finished()
         }
     }
 
+    /** Android only reports the actual route while playing. Start muted, verify, and rewind while still muted. */
+    private suspend fun prepareOnRoute(media: MediaPlayer, late: LateStart): Boolean {
+        val manager = audioManager ?: return false
+        fun checkRoute() {
+            if (player === media && sounded && runCatching { routedTo(media, late.route) }.getOrNull() != true) {
+                media.setVolume(0f, 0f)
+                clearReply()
+                pump()
+            }
+        }
+        val routing = AudioRouting.OnRoutingChangedListener { checkRoute() }
+        val devices = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = checkRoute()
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = checkRoute()
+        }
+        media.setVolume(0f, 0f)
+        releaseRouting = {
+            runCatching { media.removeOnRoutingChangedListener(routing) }
+            runCatching { manager.unregisterAudioDeviceCallback(devices) }
+        }
+        media.addOnRoutingChangedListener(routing, main)
+        manager.registerAudioDeviceCallback(devices, main)
+        media.start()
+        return withTimeoutOrNull(ROUTING_WITHIN_MS) {
+            while (player === media && late.current() && routedTo(media, late.route) == null) delay(20)
+            if (player !== media || !late.current() || routedTo(media, late.route) != true) return@withTimeoutOrNull false
+            suspendCancellableCoroutine { ready ->
+                media.setOnSeekCompleteListener {
+                    if (ready.isActive) ready.resume(true)
+                }
+                media.seekTo(0L, MediaPlayer.SEEK_PREVIOUS_SYNC)
+            }
+        } == true
+    }
+
+    /** null: the platform hasn't reported a route yet. False: an ambiguous or different route. */
+    private fun routedTo(media: MediaPlayer, route: WatchAudioRoute): Boolean? {
+        if (!canVerifyOutput(route)) return false
+        val reported = if (Build.VERSION.SDK_INT >= 36) media.routedDevices else listOfNotNull(media.routedDevice)
+        if (reported.isEmpty()) return null
+        return reported.singleOrNull()?.let { route.matches(it) } == true
+    }
+
     private fun speakNow(engine: TextToSpeech, text: String) {
-        speakingNow(true)
-        engine.language = Locale.getDefault()
         // The engine takes at most getMaxSpeechInputLength() at a time; the rest of a long reply waits in its queue.
         val most = TextToSpeech.getMaxSpeechInputLength().coerceAtMost(MAX_TTS_PIECE)
         val pieces = text.chunked(most)
-        // The reply is read once its last piece is; one piece ending leaves the rest stoppable and earbud-guarded.
-        val lastPiece = "reply-${pieces.lastIndex}"
+        if (pieces.isEmpty()) { pump(); return }
+        val prefix = "reply-${++localTtsGeneration}-"
+        val lastPiece = "$prefix${pieces.lastIndex}"
+        localTtsLast = lastPiece
+        speakingNow(true)
+        engine.language = Locale.getDefault()
+        fun settled(failed: Boolean) {
+            if (localTtsLast != lastPiece) return
+            localTtsLast = null
+            if (failed) engine.stop()
+            speakingNow(false)
+            pump()
+        }
         engine.setOnUtteranceProgressListener(
             object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) = Unit
                 override fun onDone(utteranceId: String?) {
-                    if (utteranceId != lastPiece) return
-                    main.post { speakingNow(false) }
+                    // Intermediate chunks leave this reply stoppable, unplug-guarded and ahead of late audio.
+                    if (utteranceId == lastPiece) main.post { settled(failed = false) }
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
-                    main.post { speakingNow(false) }
+                    if (utteranceId?.startsWith(prefix) == true) main.post { settled(failed = true) }
                 }
             },
         )
         pieces.forEachIndexed { i, piece ->
-            engine.speak(piece, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, "reply-$i")
+            if (engine.speak(piece, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, "$prefix$i") != TextToSpeech.SUCCESS) {
+                settled(failed = true)
+                return
+            }
         }
     }
 
@@ -215,6 +491,7 @@ class SpeechOut(private val context: Context) {
 
     private companion object {
         const val MAX_TTS_PIECE = 3_000
+        const val ROUTING_WITHIN_MS = 700L
 
         /** How long the next clip may take after the last one ended: the gateway makes one in a few seconds. */
         const val CLIP_WITHIN_MS = 20_000L
