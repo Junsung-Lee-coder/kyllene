@@ -929,6 +929,36 @@ class WatchLateSpeechTest {
         assertTrue(next.audible, "the next clip could no longer be read")
     }
 
+    @Test fun aClipThatCannotBeKeptLeavesNothingQueuedAlsoWhenItRepeatsTheReadingThatJustEnded() {
+        val link = replyReceiver()
+        link.immediate(ReplySpeech.Off, seq = 1) // The reply has no voice of its own: only later results are in play.
+        offer()
+        val read = clips.single() as RoutedLatePlayer
+        ready(read)
+        assertTrue(read.audible)
+        read.invokeCompletionListener()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(link.wakeTurnBusy(), "fixture: read to its end, nothing is owed")
+
+        // For a moment the watch can keep no clip: where its cache directory was, there is a file.
+        val cache = context.cacheDir
+        assertTrue(cache.deleteRecursively() && cache.createNewFile(), "fixture: the cache directory could not be replaced")
+        offer(report = 9) // A clip of another later result.
+        assertFalse(player.voiceDue, "a clip of another result that could not be kept left something queued")
+        offer() // The clip that was just read, come again.
+        assertTrue(cache.delete() && cache.mkdirs(), "fixture: the cache directory could not be put back")
+        assertEquals(1, clips.size, "fixture: neither clip could be kept, so neither got a player")
+        assertFalse(player.voiceDue, "a repeated clip that could not be kept left its reading queued with nothing in it")
+        assertFalse(link.wakeTurnBusy(), "hidden wake stays shut for a later result that isn't there")
+
+        // A further later result is read at once.
+        offer(report = 8)
+        assertEquals(2, clips.size, "a later result waited behind a reading with nothing in it")
+        val next = clips.last() as RoutedLatePlayer
+        ready(next)
+        assertTrue(next.audible)
+    }
+
     @Test fun aLateClipFromAnotherPhoneAskChatOrOwnerIsNotQueuedNorOneWhoseOriginWasReplacedStarted() {
         val link = replyReceiver()
         val owner = WatchScope("https://gateway.example", "personal")
