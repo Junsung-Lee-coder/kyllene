@@ -216,7 +216,9 @@ class SpeechOut internal constructor(
         }
         if (index in pieces) return
         val file = try { save(mime, bytes) } catch (_: Exception) {
-            if (id != askId && pieces.isEmpty()) lateQueue.remove(id)
+            // The entry made above for this reading, when nothing came to be in it: also for a repeat of the reading
+            // read last. Left there it would count as a later result still owed, with nothing to move it on.
+            if (pieces.isEmpty() && lateQueue[id]?.pieces === pieces) lateQueue.remove(id)
             return
         }
         pieces[index] = Piece(file, LateStart(route, scope, current, permit))
