@@ -470,6 +470,92 @@ class WatchLateSpeechTest {
         assertFalse(link.wakeTurnBusy())
     }
 
+    @Test fun theWatchsOwnVoiceStartingUpKeepsTheHiddenRecorderShutUntilItHasBeenSaid() {
+        val link = replyReceiver()
+        val hidden = hiddenRecorder(link, CompletableDeferred<ByteArray?>())
+        link.immediate(ReplySpeech.Coming, seq = 1)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        assertFalse(link.wakeTurnBusy(), "fixture: the gateway's voice was given up on")
+        // The phone says only now that the gateway's voice failed: the watch's own voice starts up.
+        link.immediate(ReplySpeech.Unavailable, seq = 2, text = "Set.")
+        val engine = shadowOf(assertNotNull(ShadowTextToSpeech.getLastTextToSpeechInstance()))
+        assertFalse(player.speaking.value, "fixture: nothing is said yet")
+        assertTrue(link.wakeTurnBusy(), "hidden wake could open while the watch's own voice was starting up")
+        scope.launch { hidden.dispatch(scope, 2_000) }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(hidden.pending.value, "the hidden recorder opened while the watch's own voice was starting up")
+
+        // Started up, it says the reply. The guard holds while it does, and lets go once it has ended.
+        val guardWhileSaid = mutableListOf<Boolean>()
+        scope.launch { player.speaking.collect { if (it) { guardWhileSaid.add(link.wakeTurnBusy()) } } }
+        engine.onInitListener.onInit(TextToSpeech.SUCCESS)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("Set.", engine.lastSpokenText)
+        assertEquals(listOf(true), guardWhileSaid, "the guard let go while the watch's own voice was saying the reply")
+        assertFalse(player.speaking.value)
+        assertFalse(link.wakeTurnBusy(), "hidden wake stayed shut after the watch's own voice had ended")
+        assertFalse(hidden.pending.value)
+    }
+
+    @Test fun theWatchsOwnVoiceThatNeverStartsUpIsGivenUpOnAndNotSaidOverALaterHiddenRecording() {
+        val link = replyReceiver()
+        val recording = CompletableDeferred<ByteArray?>()
+        val hidden = hiddenRecorder(link, recording)
+        link.immediate(ReplySpeech.Coming, seq = 1)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        link.immediate(ReplySpeech.Unavailable, seq = 2, text = "Set.")
+        val engine = shadowOf(assertNotNull(ShadowTextToSpeech.getLastTextToSpeechInstance()))
+        assertTrue(link.wakeTurnBusy(), "hidden wake could open while the watch's own voice was starting up")
+        // The engine doesn't answer for as long as a clip is waited for.
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        assertFalse(link.wakeTurnBusy(), "hidden wake stayed shut for a voice that never started up")
+        scope.launch { hidden.dispatch(scope, 2_000) }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(hidden.capturing.value, "hidden wake could not record after the voice was given up on")
+        // It answers after all, with the recorder open: what was given up on is not said any more.
+        engine.onInitListener.onInit(TextToSpeech.SUCCESS)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull(engine.lastSpokenText, "a voice that was given up on was said over the hidden recording")
+        assertFalse(player.speaking.value)
+        assertTrue(hidden.capturing.value)
+        recording.complete(null)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(hidden.pending.value)
+    }
+
+    @Test fun anEngineThatFailedToStartEarlierHoldsNeitherHiddenWakeNorLaterResultsForGood() {
+        val link = replyReceiver()
+        val owner = WatchScope("https://gateway.example", "personal")
+        link.immediate(ReplySpeech.Unavailable, seq = 1, text = "Set.")
+        val engine = shadowOf(assertNotNull(ShadowTextToSpeech.getLastTextToSpeechInstance()))
+        engine.onInitListener.onInit(TextToSpeech.ERROR)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(link.wakeTurnBusy(), "fixture: nothing is owed once the engine has failed")
+        // The next request's reply is for the watch's own voice too. The engine is there and will never be ready.
+        ReflectionHelpers.getField<MutableStateFlow<WatchTurn?>>(link, "_turn").value =
+            WatchTurn("next", null, ReplyUpdate("next", ReplyPhase.Working, chatId = "chat", scope = owner))
+        link.onMessage(WearPaths.REPLY, WearJson.encode(ReplyUpdate("next", ReplyPhase.Done, chatId = "chat", scope = owner,
+            seq = 1, speech = ReplySpeech.Unavailable, text = "Done.")))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(link.wakeTurnBusy(), "hidden wake could open while a reply still waited for the watch's own voice")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        assertFalse(link.wakeTurnBusy(), "a voice that can't start up kept hidden wake shut for good")
+        offer()
+        assertEquals(1, clips.size, "a later result waited for good behind a voice that can't start up")
+    }
+
+    @Test fun aReadingAskedForFromHistoryKeepsHiddenWakeShutWhileItsVoiceStartsUpAndIsSaid() {
+        val link = WatchLink(context, WatchStore(context), player, scope, WatchRings(context))
+        assertFalse(link.wakeTurnBusy())
+        player.say("history:1", "An earlier reply.") // As the history screen's read aloud asks.
+        val engine = shadowOf(assertNotNull(ShadowTextToSpeech.getLastTextToSpeechInstance()))
+        assertTrue(link.wakeTurnBusy(), "hidden wake could open while a reading asked for by hand was starting up")
+        engine.onInitListener.onInit(TextToSpeech.SUCCESS)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("An earlier reply.", engine.lastSpokenText)
+        assertFalse(link.wakeTurnBusy())
+    }
+
     @Test fun doneComingReservesThePlayerUntilTheSlowImmediateClipFinishes() {
         val link = replyReceiver()
         link.immediate(ReplySpeech.Coming, seq = 1)
