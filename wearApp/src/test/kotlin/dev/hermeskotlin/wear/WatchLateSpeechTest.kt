@@ -889,7 +889,7 @@ class WatchLateSpeechTest {
         shadowOf(Looper.getMainLooper()).idle()
         assertNotEquals(ShadowMediaPlayer.State.STARTED, clip.state, "the muted player was left running after its request was cancelled")
         assertFalse(clip.audible)
-        assertFalse(player.lateReading, "a start that was cancelled still counts as a later result being got ready")
+        assertFalse(player.voiceDue, "a start that was cancelled still counts as a later result being got ready")
         assertTrue(context.cacheDir.listFiles().orEmpty().none { it.name.startsWith("reply-") }, "its file was left behind")
         offer(report = 8)
         assertEquals(2, clips.size)
@@ -909,7 +909,7 @@ class WatchLateSpeechTest {
         owner.cancel()
         shadowOf(Looper.getMainLooper()).idle()
         assertNotEquals(ShadowMediaPlayer.State.STARTED, clip.state, "the muted player was left running after its owner was cancelled")
-        assertFalse(player.lateReading, "a start that was cancelled still counts as a later result being got ready")
+        assertFalse(player.voiceDue, "a start that was cancelled still counts as a later result being got ready")
         answer.complete(true) // Too late for a start that is over.
         shadowOf(Looper.getMainLooper()).idle()
         assertFalse(clip.audible)
@@ -919,7 +919,7 @@ class WatchLateSpeechTest {
         assertEquals(2, clips.size)
         val unbegun = clips.last() as RoutedLatePlayer
         ready(unbegun)
-        assertFalse(player.lateReading, "a start that never began left its player behind")
+        assertFalse(player.voiceDue, "a start that never began left its player behind")
         assertFalse(unbegun.audible)
 
         offer(report = 9)

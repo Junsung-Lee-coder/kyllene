@@ -86,14 +86,15 @@ class SpeechOut internal constructor(
     private var localTtsGeneration = 0L
 
     /**
-     * The gateway's voice for the reply to [id] is still to come or sounds: its first clip is awaited
-     * ([reserveImmediate]), or a clip of it hasn't ended. Over once its last clip has ended, one never came
-     * ([CLIP_WITHIN_MS]) or it was stopped.
+     * A voice is owed, being got ready or sounding. Owed: a reply's first clip ([reserveImmediate]) or the next clip of
+     * a reading is awaited, the watch's own voice is starting up ([say]), or a later result waits behind one of those.
+     * Being got ready: a clip has its player, a later result's still muted. Each of these ends by itself: a clip or
+     * the engine that doesn't come within [CLIP_WITHIN_MS] is given up on, a later result's start has its own bounds,
+     * and what sounds ends or is stopped.
      */
-    internal fun replyVoiceDue(id: String): Boolean = reservedImmediate == id || askId == id && (player != null || next < count)
-
-    /** A later result is being got ready, still muted, or sounds: until its last clip has ended or it was let go. */
-    internal val lateReading: Boolean get() = latePlaying && (player != null || next < count)
+    internal val voiceDue: Boolean
+        get() = reservedImmediate != null || player != null || next < count || pendingSay != null || localTtsLast != null ||
+            lateQueue.isNotEmpty() || _speaking.value
 
     /**
      * The earbuds a reply was playing through are gone, mid-reply: the reply is silenced ([WatchLink.quiet]), never
@@ -256,7 +257,9 @@ class SpeechOut internal constructor(
             return
         }
         pendingSay = text
-        if (preserveLate) main.postDelayed(fallbackInitExpired, CLIP_WITHIN_MS)
+        // The engine gets as long as a clip does, also when no first clip was awaited any more: the text must not
+        // wait for good, with later results and hidden wake held back behind it.
+        main.postDelayed(fallbackInitExpired, CLIP_WITHIN_MS)
         if (engine == null) {
             tts = TextToSpeech(context) { status ->
                 main.post {

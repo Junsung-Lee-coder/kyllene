@@ -493,10 +493,9 @@ class WatchLink(
     /** Hidden wake never uses quiet(): even a pending reply can make quiet send STOP. */
     // UI timeout or changing the displayed chat doesn't prove a submitted request stopped on the Phone.
     private var unsettledAsk: String? = null
-    // "Coming" stays on the turn for good, so the voice itself says when it's over: ended, never come or stopped.
-    // A later result holds it shut too, from before it is heard: hidden wake must not open over one being got ready.
-    internal fun wakeTurnBusy(): Boolean = unsettledAsk != null || speech.lateReading ||
-        _turn.value?.let { it.running || it.update.speech == ReplySpeech.Coming && speech.replyVoiceDue(it.askId) } == true
+    // "Coming" stays on the turn for good, so the player is asked what is still owed: a voice awaited, starting up,
+    // being got ready or sounding, a reply's, a later result's or one asked for by hand. Hidden wake opens over none.
+    internal fun wakeTurnBusy(): Boolean = unsettledAsk != null || speech.voiceDue || _turn.value?.running == true
 
     private fun verifiedWakeTarget(chat: WatchChatChoice): Boolean = profileChecked && profileSync && safeBackgroundWake && !remoteWakeBusy &&
         store.chat.value == chat && (chat.botProfile == null || botChats) &&
