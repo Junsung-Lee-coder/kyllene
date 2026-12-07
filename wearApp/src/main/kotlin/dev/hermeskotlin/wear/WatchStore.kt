@@ -5,6 +5,7 @@ import androidx.core.content.edit
 import dev.hermeskotlin.wearlink.WatchScope
 import dev.hermeskotlin.wearlink.WatchAccent
 import dev.hermeskotlin.wearlink.WearJson
+import dev.hermeskotlin.wearlink.WatchWakeSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -93,6 +94,35 @@ class WatchStore(context: Context) {
         }
     }
 
+    private val _wake = MutableStateFlow(prefs.getString(WAKE, null)?.let { WearJson.decode<WatchWakeSettings>(it.encodeToByteArray()) } ?: WatchWakeSettings())
+
+    /**
+     * The wake phrase settings the phone last sent, kept between launches; off until it sends them. A status
+     * saying nothing of them changes nothing here.
+     */
+    val wake: StateFlow<WatchWakeSettings> = _wake.asStateFlow()
+
+    @Synchronized
+    fun setWake(value: WatchWakeSettings) {
+        if (_wake.value == value) return
+        _wake.value = value
+        prefs.edit { putString(WAKE, WearJson.encode(value).decodeToString()) }
+    }
+
+    private val _backgroundWake = MutableStateFlow(prefs.getBoolean(WAKE_BACKGROUND, false))
+
+    /**
+     * Watch-local opt-in to listen in the short screen-on window when the watch app is not open, using an on-device
+     * recognizer and microphone standby service. Defaults off; toggling it never changes [wake].
+     */
+    val backgroundWake: StateFlow<Boolean> = _backgroundWake.asStateFlow()
+
+    fun setBackgroundWake(on: Boolean) {
+        if (_backgroundWake.value == on) return
+        _backgroundWake.value = on
+        prefs.edit { putBoolean(WAKE_BACKGROUND, on) }
+    }
+
     private val _live = MutableStateFlow(prefs.getBoolean(LIVE, true))
 
     /** Talk live, in a voice call, when the gateway can; off, the watch listens and sends what it heard. */
@@ -129,6 +159,8 @@ class WatchStore(context: Context) {
         const val CONTEXT = "chat_context"
         const val SPEAK = "speak"
         const val LIVE = "live"
+        const val WAKE = "wake"
+        const val WAKE_BACKGROUND = "wake_background"
         const val LAST_REPLY = "last_reply"
         const val ASKED_TO_RING = "asked_to_ring"
         const val MAX_KEPT = 400

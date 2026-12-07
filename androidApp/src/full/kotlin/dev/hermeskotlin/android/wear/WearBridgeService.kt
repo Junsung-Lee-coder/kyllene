@@ -25,6 +25,7 @@ import dev.hermeskotlin.wearlink.RingEnd
 import dev.hermeskotlin.wearlink.RingOn
 import dev.hermeskotlin.wearlink.WatchAsk
 import dev.hermeskotlin.wearlink.WatchStop
+import dev.hermeskotlin.wearlink.WakeClaim
 import dev.hermeskotlin.wearlink.WearJson
 import dev.hermeskotlin.wearlink.WearPaths
 import kotlinx.coroutines.CoroutineScope
@@ -70,6 +71,8 @@ class WearBridgeService : WearableListenerService() {
             }
             WearPaths.TEXT_INPUT -> WearJson.decode<WatchInput>(event.data)?.let { relay.textInput(node, it) }
             WearPaths.LATE_SPEECH -> WearJson.decode<WatchStop>(event.data)?.let { relay.retireLateSpeech(node, it.askId) }
+            // The watch heard its wake phrase; the first of the phone's and the watch's claims starts.
+            WearPaths.WAKE_CLAIM -> WearJson.decode<WakeClaim>(event.data)?.let { relay.wakeClaim(node, it) }
             WearPaths.DEFAULT_CALL -> WearJson.decode<String>(event.data)?.let { relay.defaultCall(node, it); keepUp() }
             WearPaths.CALL_START, WearPaths.BOT_CALL_START, WearPaths.DEFAULT_CALL_START -> WearJson.decode<CallStart>(event.data)?.let {
                 if (event.path == WearPaths.BOT_CALL_START && it.botProfile.isNullOrBlank()) return

@@ -72,6 +72,13 @@ class LatestVoiceReplies(
     private val onOutcome: (Outcome) -> Unit = {},
     private val mediaBusy: StateFlow<Boolean> = MutableStateFlow(false),
     private val watchAccount: suspend (GatewayUrl) -> String? = account,
+    /**
+     * Takes the media for a later final read aloud on the phone (true, before its first clip is fetched) and gives it
+     * back (false, once its last has ended or it stops). One claim shared with what listens for a wake phrase: refused
+     * (false) while that has the media, and then nothing is read; held, that stays shut. [mediaBusy] must not count
+     * this reading itself.
+     */
+    private val onReading: (Boolean) -> Boolean = { true },
 ) {
     /** How a later final, or the armed slot, ended. */
     enum class Outcome { Off, Silenced, NoWords, Busy, Phone, Watch, Refused }
@@ -114,8 +121,12 @@ class LatestVoiceReplies(
     }
 
     private data class WatchClock(val link: String, val order: Long = 0, val askId: String? = null)
+    /** What is kept of one stamped link: the node it was stamped for and the highest ordinal an Ask was taken at on it, 0 for none. */
+    private data class LinkMark(val node: String, val taken: Long = 0)
+    /** [links]: each stamped link's mark, oldest first, kept when the link retires; only the newest [KEPT_LINKS]. */
     private data class Inputs(val latest: Long = 0, val phone: Long = 0, val dispatch: Long = 0,
-                              val watches: Map<String, WatchClock> = emptyMap())
+                              val watches: Map<String, WatchClock> = emptyMap(),
+                              val links: Map<String, LinkMark> = emptyMap())
 
     /** One accepted ordinary Ask, distinct from permission to follow its later results. */
     internal class WatchDispatch(val node: String, val link: String, val order: Long, val askId: String, val serial: Long,
@@ -134,7 +145,9 @@ class LatestVoiceReplies(
             if (held != null) return "$process:${was.phone}:${held.link}"
             val clock = WatchClock(Uuid.random().toString())
             val watches = (was.watches + (node to clock)).entries.toList().takeLast(16).associate { it.toPair() }
-            if (inputs.compareAndSet(was, was.copy(watches = watches))) return "$process:${was.phone}:${clock.link}"
+            // Outlives the clock, so a frame stamped for this link can still be judged once it has retired.
+            val links = (was.links + (clock.link to LinkMark(node))).entries.toList().takeLast(KEPT_LINKS).associate { it.toPair() }
+            if (inputs.compareAndSet(was, was.copy(watches = watches, links = links))) return "$process:${was.phone}:${clock.link}"
         }
     }
 
@@ -208,8 +221,11 @@ class LatestVoiceReplies(
             if (input.order == clock.order && (!text || clock.askId != null)) return null
             val late = !text && input.phoneEpoch == "$process:${was.phone}:${clock.link}"
             val newInput = late || (text && input.order > clock.order)
+            // A mark already dropped is not made again: nothing is said of that link's frames from then on.
+            val mark = was.links[clock.link]
             val next = was.copy(latest = was.latest + if (newInput) 1 else 0, dispatch = was.dispatch + 1,
-                watches = was.watches + (node to clock.copy(order = input.order, askId = askId)))
+                watches = was.watches + (node to clock.copy(order = input.order, askId = askId)),
+                links = if (mark == null) was.links else was.links + (clock.link to mark.copy(taken = maxOf(mark.taken, input.order))))
             if (!inputs.compareAndSet(was, next)) continue
             if (newInput) clearOlder(next.latest)
             return WatchDispatch(node, clock.link, input.order, askId, next.dispatch,
@@ -226,6 +242,30 @@ class LatestVoiceReplies(
         return clock.order == dispatch.order && clock.askId == dispatch.askId
     }
 
+    /**
+     * The Ask [node]'s current link took at [order] or after it, if any: for an Ask taken here and then dropped before
+     * it was sent on, whether the Watch has asked since, so that only that later Ask's own end is owed.
+     */
+    internal fun watchAskSince(node: String, order: Long): String? =
+        inputs.load().watches[node]?.takeIf { it.order >= order }?.askId
+
+    /**
+     * Whether this process can show it never took the Ask [node] stamped [input], and that the Watch has asked nothing
+     * since: it wrote that stamp itself, so no other process could take the frame; an Ask is only ever taken on the
+     * link it is stamped for, and every Ask taken on that link, or on a link stamped for the node after it, came before
+     * this one. Links stamped earlier say nothing here: the Watch's ordinals start again when it restarts. False for
+     * whatever it can't show: another process's stamp, a link whose mark is gone or was another node's, or an Ask at
+     * or below one taken, which may be that Ask's frame come again or one the Watch has asked past.
+     */
+    internal fun neverTookWatchAsk(node: String, input: WatchInput): Boolean {
+        val dispatch = input.dispatchEpoch ?: input.phoneEpoch
+        if (dispatch.substringBefore(':') != process) return false
+        val link = dispatch.substringAfterLast(':')
+        val since = inputs.load().links.entries.dropWhile { it.key != link }
+        val own = since.firstOrNull()?.value ?: return false
+        return own.node == node && since.none { it.value.node == node && it.value.taken >= input.order }
+    }
+
     private fun unlisten(was: Armed) {
         was.watch?.retire()
         onOutcome(Outcome.Off)
@@ -237,6 +277,12 @@ class LatestVoiceReplies(
         if (entry.watch?.let(matches) == true) off(entry)
     }
 
+    /**
+     * The Watch asks this for one clip as the last thing before it lets it sound. The answer is the last look at the
+     * inputs and the slot, after every wait here, and a newer input changes those first: one taken before that look
+     * refuses the clip. One taken after it finds the answer on its way and that clip about to sound or sounding; as
+     * on the phone, it then stops the next clip, never that one.
+     */
     internal suspend fun allowWatchStart(node: String, clip: LateWatchClip): Boolean {
         val entry = slot.value ?: return false
         val watch = entry.watch ?: return false
@@ -454,6 +500,12 @@ class LatestVoiceReplies(
     /** Plays clips from [next] until it has none, or one may no longer start; how many it played. */
     private suspend fun play(entry: Armed, next: suspend (index: Int) -> SpokenAudio?): Int {
         if (mediaBusy.value) return 0
+        // One claim, taken or refused at once, before anything is fetched; given back on every way out.
+        if (!onReading(true)) return 0
+        return try { playClips(entry, next) } finally { onReading(false) }
+    }
+
+    private suspend fun playClips(entry: Armed, next: suspend (index: Int) -> SpokenAudio?): Int {
         var played = 0
         coroutineScope {
             val lost = AtomicBoolean(false)
@@ -492,5 +544,6 @@ class LatestVoiceReplies(
         private const val WATCH_ACCOUNT_MS = 2_500L
         private const val PENDING_WATCH_FINALS = 16
         private const val WATCH_FINAL_CHARS = 64_000
+        private const val KEPT_LINKS = 16
     }
 }

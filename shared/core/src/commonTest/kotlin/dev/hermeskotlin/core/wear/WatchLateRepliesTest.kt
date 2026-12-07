@@ -39,6 +39,7 @@ import dev.hermeskotlin.wearlink.WearPaths
 import io.ktor.client.engine.mock.toByteArray
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -101,6 +102,12 @@ class WatchLateRepliesTest {
             .mapNotNull { WearJson.decode<ReplyUpdate>(it.data) }
     }
 
+    /** Holds the gateway's next answer to whose session this is: [entered] once it is asked, answered on [release]. */
+    private class HeldAccountCheck {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+    }
+
     private class Rig(
         val relay: WatchRelay,
         val gateway: FakeGateway,
@@ -122,6 +129,7 @@ class WatchLateRepliesTest {
         val finishImmediateTts: CompletableDeferred<Unit>?,
         val freshAuthEntered: CompletableDeferred<Unit>,
         val finishFreshAuth: CompletableDeferred<Unit>?,
+        val heldAccountCheck: MutableStateFlow<HeldAccountCheck?>,
         val setHistory: (String) -> Unit,
     )
 
@@ -162,6 +170,7 @@ class WatchLateRepliesTest {
         val finishImmediateTts = if (holdImmediateTts) CompletableDeferred<Unit>() else null
         val freshAuthEntered = CompletableDeferred<Unit>()
         val finishFreshAuth = if (holdFreshAuth) CompletableDeferred<Unit>() else null
+        val heldAccountCheck = MutableStateFlow<HeldAccountCheck?>(null)
         var accountChecks = 0
         val gateway = FakeGateway(backgroundScope, reconnects = true).apply {
             ready = { """{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}""" }
@@ -180,6 +189,10 @@ class WatchLateRepliesTest {
                         if (++accountChecks == 2 && holdFreshAuth) {
                             freshAuthEntered.complete(Unit)
                             finishFreshAuth!!.await()
+                        }
+                        heldAccountCheck.value?.let { held ->
+                            held.entered.complete(Unit)
+                            held.release.await()
                         }
                         json("""{"user_id":${account.value?.let(::JsonPrimitive)},"provider":"github"}""")
                     }
@@ -256,7 +269,7 @@ class WatchLateRepliesTest {
         return Rig(relay, gateway, outbox, speakBodies, latest, phonePlays, account, laterSynthesisGate,
             laterSynthesisEntered, phoneAtStart, phoneReady, phoneFinished, settings,
             transcriptionEntered, transcriptionCount, transcribe, immediateEntered, finishImmediateTts,
-            freshAuthEntered, finishFreshAuth) { history = it }
+            freshAuthEntered, finishFreshAuth, heldAccountCheck) { history = it }
     }
 
     /** Completes the originating watch ask on a brand-new chat (`stored-1`) and verifies its immediate reply. */
@@ -462,6 +475,170 @@ class WatchLateRepliesTest {
             s.relay.busy.first { !it }
             deliverWake(s, active, "15 minutes have passed.")
             assertEquals("review", s.offered().askId)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun anAskStampedForALinkRetiredOnTheWayIsToldItFailedAndNothingIsDispatched() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val old = s.latest.phoneEpoch(watchNode)
+            // The watch committed this recording on the old link; that link is gone before its channel is read.
+            s.relay.expect()
+            changeAuthority(s, pairing = true)
+            s.beginRecorded(epoch = old)
+            s.relay.busy.first { !it }
+            runCurrent()
+            val told = s.outbox.replies().filter { it.askId == "review" }
+            assertEquals(listOf(ReplyPhase.Failed), told.map { it.phase }, "a refused ask ends with its own reply, once: the watch waits on nothing else")
+            assertEquals(1, told.single().seq, "newer than the watch's own first state of the ask")
+            assertNotNull(told.single().error)
+            assertEquals(null, told.single().scope, "it ends the ask and names nothing the watch could adopt")
+            assertEquals(0, s.transcriptionCount.value, "refused before speech transcription")
+            assertEquals(0, s.gateway.sent("prompt.submit").size)
+            assertEquals(null, s.relay.session.value)
+            assertEquals(null, s.latest.armedChat)
+            assertTrue(s.outbox.streams.value.isEmpty())
+        } finally { s.relay.close() }
+    }
+
+    @Test fun anAskWhoseLinkRetiresBeforeItsTurnBeginsIsToldItFailed() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            // Read off its channel on the current link; the watch drops off before the relay starts its turn.
+            s.beginRecorded()
+            s.relay.lateWatches(emptySet())
+            s.relay.busy.first { !it }
+            runCurrent()
+            val told = s.outbox.replies().filter { it.askId == "review" }
+            assertEquals(listOf(ReplyPhase.Failed), told.map { it.phase })
+            assertEquals(0, s.transcriptionCount.value)
+            assertEquals(0, s.gateway.sent("prompt.submit").size)
+            assertEquals(null, s.latest.armedChat)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun onlyARefusedAskTheWatchStillWaitsOnIsToldAndTheActiveAskGoesOn() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val old = s.latest.phoneEpoch(watchNode)
+            changeAuthority(s, pairing = true)
+            val fresh = s.refreshedPhoneEpoch()
+            s.beginRecorded(epoch = fresh, order = 10, dispatchEpoch = fresh)
+            val active = waitForTurn(s)
+            // Asked after the active one but stamped for the retired link: the watch waits on it. A lower ordinal was
+            // asked past on the watch too, and the active ask's own ordinal is that ask again: neither is owed a word.
+            listOf("newer" to WatchInput(old, 11, old), "older" to WatchInput(old, 9, fresh), "repeat" to WatchInput(fresh, 10, fresh)).forEach { (id, input) ->
+                val stale = WatchAsk(id, chatId = "old-chat", scope = watchScope, audioType = "audio/wav", input = input)
+                val (received, audio) = checkNotNull(RecordedAsk.read(RecordedAsk.write(stale, byteArrayOf(1))))
+                s.relay.ask(watchNode, received, audio)
+            }
+            runCurrent()
+            val told = s.outbox.replies().filter { it.askId != "review" }
+            assertEquals(listOf("newer"), told.map { it.askId })
+            assertEquals(ReplyPhase.Failed, told.single().phase)
+            assertEquals(null, told.single().chatId, "a refusal may not move the watch back to the chat it was asked in")
+            assertEquals(null, told.single().scope)
+            assertEquals(1, s.transcriptionCount.value, "none of them reaches speech transcription")
+            assertTrue(s.relay.session.value === active && active.state.value.running, "the active ask may not be replaced or interrupted")
+            assertTrue(s.outbox.replies().none { it.askId == "review" && it.phase == ReplyPhase.Failed })
+            s.completeTurn()
+            s.relay.busy.first { !it }
+            assertTrue(s.outbox.replies().any { it.askId == "review" && it.phase == ReplyPhase.Done && it.text == "Set." })
+        } finally { s.relay.close() }
+    }
+
+    @Test fun anAskOvertakenByATextNoticeBeforeItWasSentEndsOnItsOwnSequence() = runTest(timeout = 10.seconds) {
+        val s = rig(holdTranscribe = true)
+        try {
+            s.beginRecorded()
+            s.transcriptionEntered.await()
+            // The watch typed something newer, and that text's own ask never arrives.
+            s.relay.textInput(watchNode, WatchInput(s.latest.phoneEpoch(watchNode), 2))
+            s.transcribe!!.complete(Unit)
+            s.relay.busy.first { !it }
+            runCurrent()
+            val told = s.outbox.replies().filter { it.askId == "review" }
+            assertEquals(ReplyPhase.Failed, told.last().phase, "an ask given up before it was sent ends with its own reply")
+            assertEquals(1, told.count { it.phase == ReplyPhase.Failed })
+            assertTrue(told.size > 1, "fixture: it had already told the watch it was transcribing")
+            assertEquals((1..told.size).toList(), told.map { it.seq }, "on the ask's own sequence, after what it told before")
+            assertEquals(null, told.last().chatId)
+            assertEquals(null, told.last().scope)
+            assertEquals(0, s.gateway.sent("prompt.submit").size, "nothing of it went to the gateway")
+            assertEquals(null, s.latest.armedChat)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun aFrameThatComesAgainAfterItsAskWasDispatchedIsNeverToldItFailed() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val ask = WatchAsk("review", scope = watchScope, audioType = "audio/wav", input = WatchInput(s.latest.phoneEpoch(watchNode), 1))
+            val frame = RecordedAsk.write(ask, byteArrayOf(1))
+            fun deliver() {
+                val (received, audio) = checkNotNull(RecordedAsk.read(frame))
+                s.relay.ask(watchNode, received, audio)
+            }
+            deliver()
+            waitForTurn(s)
+            check(s.gateway.sent("prompt.submit").size == 1) { "fixture: the ask was dispatched" }
+            // Its link retires and loses its clock; then another watch's ask takes the relay's turn.
+            s.relay.lateWatches(emptySet())
+            s.relay.ask("watch-2", WatchAsk("other", "hello", scope = watchScope))
+            runCurrent()
+            // The same frame again. Nothing shows this ask never ran, so nothing may be said of it: a refusal would
+            // settle on the watch a request the gateway may still be answering.
+            deliver()
+            runCurrent()
+            advanceTimeBy(1_000)
+            runCurrent()
+            assertTrue(s.outbox.replies().none { it.askId == "review" && (it.phase == ReplyPhase.Failed || it.phase == ReplyPhase.Done) },
+                "a repeated frame of a dispatched ask was given an end")
+        } finally { s.relay.close() }
+    }
+
+    @Test fun aWatchThatRestartedItsOrdinalsIsStillToldOfAnAskItsFreshLinkNeverTook() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            // Before the watch reboots: an ask at a high ordinal is taken and answered on its first link.
+            askAndFinishImmediate(s, "before-reboot", byteArrayOf(1), inputOrder = 1_000_000)
+            // It reboots: that link retires, a fresh one is stamped, and the watch's ordinals start low again.
+            changeAuthority(s, pairing = true)
+            val fresh = s.latest.phoneEpoch(watchNode)
+            val ask = WatchAsk("after-reboot", scope = watchScope, audioType = "audio/wav", input = WatchInput(fresh, 7))
+            val (received, audio) = checkNotNull(RecordedAsk.read(RecordedAsk.write(ask, byteArrayOf(1))))
+            // The fresh link retires in turn before the recording's channel is read.
+            s.relay.expect()
+            changeAuthority(s, pairing = true)
+            s.relay.ask(watchNode, received, audio)
+            s.relay.busy.first { !it }
+            runCurrent()
+            val told = s.outbox.replies().filter { it.askId == "after-reboot" }
+            assertEquals(listOf(ReplyPhase.Failed), told.map { it.phase },
+                "what an earlier link took, at ordinals from before the reboot, says nothing of this link's ask")
+            assertEquals(null, told.single().chatId)
+            assertEquals(null, told.single().scope)
+            assertEquals(1, s.transcriptionCount.value, "only the ask from before the reboot was ever transcribed")
+            assertEquals(1, s.gateway.sent("prompt.submit").size)
+        } finally { s.relay.close() }
+    }
+
+    @Test fun aFrameWhoseLinkIsNoLongerOnRecordGetsNoWord() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val first = s.latest.phoneEpoch(watchNode)
+            // The watch comes and goes until what was kept of its first link has been dropped.
+            repeat(17) {
+                s.relay.lateWatches(emptySet())
+                s.latest.phoneEpoch(watchNode)
+            }
+            s.relay.expect()
+            s.beginRecorded(epoch = first)
+            s.relay.busy.first { !it }
+            runCurrent()
+            assertTrue(s.outbox.replies().none { it.askId == "review" },
+                "nothing shows whether that link ever took this ask, so nothing may be said of it")
+            assertEquals(0, s.transcriptionCount.value)
+            assertEquals(0, s.gateway.sent("prompt.submit").size)
         } finally { s.relay.close() }
     }
 
@@ -1052,6 +1229,83 @@ class WatchLateRepliesTest {
             val clip = s.offered()
             s.latest.textInput()
             assertFalse(s.relay.allowLateSpeech(watchNode, clip))
+        } finally { s.relay.close() }
+    }
+
+    // Two sentences, each too long to share the first clip with the other.
+    private val twoClips =
+        "The first check finished without a single failure and every part of it was written down for later reading. " +
+            "The second check found two things that should be looked at again before anyone relies on what it reported."
+
+    private suspend fun Rig.offeredClips(count: Int): List<LateWatchClip> =
+        outbox.streams.first { s -> s.count { it.path == WearPaths.LATE_SPEECH } >= count }
+            .filter { it.path == WearPaths.LATE_SPEECH }
+            .map { assertNotNull(LateWatchClip.read(it.data)).first }
+
+    @Test
+    fun phoneTextTakenWhileTheWatchStartIsStillBeingCheckedRefusesIt() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, "15 minutes have passed.")
+            val clip = s.offered()
+            // The watch's request has arrived, and the phone is asking the gateway whose session this is.
+            val held = HeldAccountCheck()
+            s.heldAccountCheck.value = held
+            val answer = async { s.relay.allowLateSpeech(watchNode, clip) }
+            held.entered.await()
+            s.heldAccountCheck.value = null
+            s.latest.textInput()
+            held.release.complete(Unit)
+            assertFalse(answer.await(), "a start was granted although text was taken before the phone answered")
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip))
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun phoneTextAfterAGrantedStartRefusesTheNextClipOfThatReading() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, twoClips)
+            val (first, second) = s.offeredClips(2)
+            assertEquals(listOf(0 to 2, 1 to 2), listOf(first.index to first.count, second.index to second.count))
+            assertEquals(first.report, second.report)
+            // The phone has answered for the first clip: on the watch it sounds by now, or is about to.
+            assertTrue(s.relay.allowLateSpeech(watchNode, first))
+            s.latest.textInput()
+            assertFalse(s.relay.allowLateSpeech(watchNode, second), "the next clip was granted after newer phone input")
+            assertFalse(s.relay.allowLateSpeech(watchNode, first))
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun theClipsOfOneReadingAreGrantedOnceEachAndNeverAnEarlierOneAfterALater() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, twoClips)
+            val (first, second) = s.offeredClips(2)
+            assertFalse(s.relay.allowLateSpeech(watchNode, first.copy(index = 2)), "a clip outside its reading")
+            assertFalse(s.relay.allowLateSpeech(watchNode, first.copy(report = first.report + 1)), "a reading never offered")
+            assertTrue(s.relay.allowLateSpeech(watchNode, first))
+            assertFalse(s.relay.allowLateSpeech(watchNode, first), "the same start asked for again")
+            assertTrue(s.relay.allowLateSpeech(watchNode, second))
+            assertFalse(s.relay.allowLateSpeech(watchNode, second), "the same start asked for again")
+            assertFalse(s.relay.allowLateSpeech(watchNode, first), "an earlier clip after a later one")
+        } finally { s.relay.close() }
+    }
+
+    @Test
+    fun aStartAskedForAfterTheSettingWentOffAndOnAgainIsRefused() = runTest(timeout = 10.seconds) {
+        val s = rig()
+        try {
+            val session = askAndFinishImmediate(s, "record", byteArrayOf(1))
+            deliverWake(s, session, "15 minutes have passed.")
+            val clip = s.offered()
+            changeAuthority(s, pairing = false)
+            assertEquals(null, s.latest.armedChat)
+            assertFalse(s.relay.allowLateSpeech(watchNode, clip), "a clip offered under the earlier opt-in was granted")
         } finally { s.relay.close() }
     }
 

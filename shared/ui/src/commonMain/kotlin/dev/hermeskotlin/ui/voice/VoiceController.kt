@@ -2,6 +2,8 @@ package dev.hermeskotlin.ui.voice
 
 import dev.hermeskotlin.core.voice.LatestVoiceReplies
 import kotlinx.coroutines.flow.combine
+import dev.hermeskotlin.wearlink.WAKE_IDLE_MS
+import dev.hermeskotlin.wearlink.WakeEndSilence
 import dev.hermeskotlin.core.chat.ChatMessage
 import dev.hermeskotlin.core.chat.ChatSession
 import dev.hermeskotlin.core.chat.ChatState
@@ -162,6 +164,16 @@ class VoiceController(
     private val liveTranscripts: LiveTranscripts? = null,
     /** Reads later finals of the chat a voice request went to while it's the latest input ([LatestVoiceReplies]). */
     private val latestVoiceReplies: LatestVoiceReplies? = null,
+    /**
+     * False for a voice that starts with Kyllene out of sight (a headset press, the wake phrase): what it sends is the
+     * latest input, so nothing earlier is read after it, and its own later finals aren't read either.
+     */
+    private val readsLaterFinals: Boolean = true,
+    private val ownsKeepAlive: Boolean = false,
+    private val beforeWakeCapture: (() -> Boolean)? = null,
+    private val beforeWakePrompt: (() -> Boolean)? = null,
+    private val beforeWakeLive: (() -> Boolean)? = null,
+    private val onWakeLiveStarted: () -> Unit = {},
     // Last, so callers can still pass it as a trailing lambda.
     private val liveCalls: LiveCalls? = null,
 ) {
@@ -191,13 +203,19 @@ class VoiceController(
             stopReading()
         }
         scope.coroutineContext[Job]?.invokeOnCompletion { quiet() }
-        // Whether this controller's voice has the microphone or the speaker, for what reads later finals (VoiceMedia).
+        // Whether this controller's voice has the microphone or the speaker, for what reads later finals (VoiceMedia)
+        // and for the wake phrase, which listens only while every voice on the phone is idle (Talk at Ready counts as
+        // idle).
         scope.launch {
             combine(_chat, _reading, _dictation) { chat, reading, dictation ->
                 chat.phase !in IDLE_PHASES || reading.key != null || dictation.active
             }.collect { VoiceMedia.report(this@VoiceController, it) }
         }
-        scope.coroutineContext[Job]?.invokeOnCompletion { VoiceMedia.report(this@VoiceController, false) }
+        VoiceMedia.probe(this) { _chat.value.phase !in IDLE_PHASES || _reading.value.key != null || _dictation.value.active }
+        scope.coroutineContext[Job]?.invokeOnCompletion {
+            VoiceMedia.report(this@VoiceController, false)
+            VoiceMedia.probe(this@VoiceController, null)
+        }
     }
 
     /** The voice request this controller sent last, for [LatestVoiceReplies]. */
@@ -211,11 +229,12 @@ class VoiceController(
 
     /**
      * A voice request is being sent in [session]: it's the latest input. A Talk request's chat has its later finals
-     * read; another voice chat's request (a chained chat or call) only counts as the newer input, arming nothing.
+     * read; another voice chat's request (a chained chat or call), or one from a voice that started out of sight
+     * ([readsLaterFinals]), only counts as the newer input, arming nothing.
      */
     private suspend fun voiceRequest(session: ChatSession, gateway: GatewayUrl, profile: String?) {
         val reader = latestVoiceReplies ?: return
-        if (!_chat.value.manual) {
+        if (!_chat.value.manual || !readsLaterFinals) {
             voiceTicket = null
             reader.otherInput()
             return
@@ -223,6 +242,23 @@ class VoiceController(
         val ticket = reader.voiceInput()
         voiceTicket = ticket
         reader.follow(session, gateway, profile, ticket)
+    }
+
+    /** The next recording ends on this quiet spell: it was started by the wake phrase. Once; null: none waiting. */
+    private var wakeEndMs: Long? = null
+
+    /**
+     * Talk is Ready and the wake phrase was heard: the next request is recorded, and a quiet spell of [endMs] ends
+     * it (nothing said within [WAKE_IDLE_MS], nothing is sent). Only when the press is taken: false, and nothing armed,
+     * otherwise, so a later Mic press is never cut short by it.
+     */
+    fun wakeTalk(endMs: Int): Boolean {
+        val presses = talkPresses
+        if (_chat.value.phase != VoicePhase.Ready || chatJob?.isActive != true || presses == null) return false
+        wakeEndMs = WakeEndSilence.clamp(endMs).toLong()
+        if (presses.trySend(Unit).isSuccess) return true
+        wakeEndMs = null
+        return false
     }
     private var speechJob: Job? = null
     /** The gateway whose speech socket couldn't open in this chat; its replies are read out once they're done. */
@@ -302,8 +338,62 @@ class VoiceController(
         ringback: Boolean = false,
         /** Talk or a live call for a chat started on the phone; the chat's own voice otherwise. */
         mode: VoiceMode = VoiceMode.Stock,
+        /**
+         * This chat was started by the wake phrase: its first recording ends on this quiet spell. Null: as ever.
+         * Every start sets it, so none is left over from before.
+         */
+        wakeEndMs: Int? = null,
     ) {
-        if (chatJob?.isActive == true) return
+        startChatInternal(session, gateway, profile, pauseMs, opener, ringback, mode, requireKeepAlive = false, wakeEndMs = wakeEndMs)
+    }
+
+    /**
+     * Starts manual Talk while Kyllene's UI is hidden: queues [keepAlive] admission synchronously, waits for the
+     * foreground service acknowledgement (bounded by [admissionTimeoutMs]), runs [prepareCapture] only after admission
+     * succeeds, and fails closed without opening the microphone on refusal, timeout, or failed verification.
+     */
+    fun startBackgroundTalk(
+        session: ChatSession,
+        gateway: GatewayUrl,
+        profile: String?,
+        pauseMs: Long = VoiceActivity().silenceMs,
+        admissionTimeoutMs: Long = BACKGROUND_ADMISSION_TIMEOUT_MS,
+        prepareCapture: suspend () -> Boolean = { true },
+        onEnd: () -> Unit,
+        onEnded: () -> Unit,
+    ): Boolean = startChatInternal(
+        session = session,
+        gateway = gateway,
+        profile = profile,
+        pauseMs = pauseMs,
+        opener = null,
+        ringback = false,
+        mode = VoiceMode.Manual,
+        requireKeepAlive = true,
+        wakeEndMs = null,
+        admissionTimeoutMs = admissionTimeoutMs,
+        prepareCapture = prepareCapture,
+        onEnd = onEnd,
+        onEnded = onEnded,
+    )
+
+    private fun startChatInternal(
+        session: ChatSession,
+        gateway: GatewayUrl,
+        profile: String?,
+        pauseMs: Long,
+        opener: CallReason?,
+        ringback: Boolean,
+        mode: VoiceMode,
+        requireKeepAlive: Boolean,
+        wakeEndMs: Int?,
+        admissionTimeoutMs: Long = BACKGROUND_ADMISSION_TIMEOUT_MS,
+        prepareCapture: suspend () -> Boolean = { true },
+        onEnd: () -> Unit = ::stopChat,
+        onEnded: () -> Unit = {},
+    ): Boolean {
+        if (chatJob?.isActive == true) return false
+        this.wakeEndMs = wakeEndMs?.let { WakeEndSilence.clamp(it).toLong() }
         cancelDictation()
         // The voice chat has the speaker now.
         stopReading()
@@ -316,7 +406,9 @@ class VoiceController(
         noSpeechStream = null
         // A new chat listens over its replies afresh, even one that starts by answering a question already asked.
         echoHolds = 0
-        away = false
+        away = requireKeepAlive
+        if (requireKeepAlive) outOfSight = true
+        val admitted = if (requireKeepAlive) CompletableDeferred<Boolean>() else null
         var windingDown = emptyList<Job>()
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var ringing: Job? = null
@@ -324,6 +416,10 @@ class VoiceController(
                 // Inside the try, so an End while it waits still puts the panel back. One that hasn't ended by then
                 // is stuck, and no later chat waits on it again.
                 if (withTimeoutOrNull(WIND_DOWN_MS) { windingDown.joinAll() } == null) VoiceChats.forget(windingDown)
+                if (admitted != null) {
+                    val admittedOk = withTimeoutOrNull(admissionTimeoutMs) { admitted.await() } == true
+                    if (!admittedOk || !prepareCapture()) return@launch
+                }
                 ringing = if (ringback) launch {
                     try {
                         while (isActive) {
@@ -385,29 +481,63 @@ class VoiceController(
         // One chat at a time, app-wide. This one counts as on first, so another screen's, ending at once inside
         // endOthers on the main thread, leaves the call service up for it. It routes only once every earlier one (this
         // screen's last, still winding down, too) has let its route and microphone go.
-        VoiceChats.started(job, this) {
+        VoiceChats.started(job, this, manual = mode == VoiceMode.Manual, hidden = requireKeepAlive) {
             endedElsewhere = true
             stopChat()
         }
         windingDown = VoiceChats.endOthers(this, job)
         // Held now, on the tap: Android only lets the microphone go to the background from the foreground.
-        held = keepAlive?.hold(
-            onEnd = ::stopChat,
-            onLost = {
-                held = false
-                // Refused after the app already went away: it can't listen from there.
-                if (away) stopChat()
-            },
-        ) == true
+        held = if (admitted != null) {
+            keepAlive?.holdWithAdmission(
+                onEnd = onEnd,
+                onLost = {
+                    if (chatJob === job) held = false
+                    admitted.complete(false)
+                    if (away && chatJob === job) onEnd()
+                },
+                onAdmitted = {
+                    if (chatJob === job && !job.isCancelled && !job.isCompleted) {
+                        admitted.complete(true)
+                    }
+                },
+            ) == true
+        } else {
+            keepAlive?.hold(
+                onEnd = ::stopChat,
+                onLost = {
+                    held = false
+                    // Refused after the app already went away: it can't listen from there.
+                    if (away) stopChat()
+                },
+            ) == true
+        }
+        if (requireKeepAlive && !held) {
+            chatJob = null
+            admitted?.cancel()
+            VoiceChats.ended(job)
+            _chat.value = VoiceChatState()
+            job.cancel()
+            onEnded()
+            return false
+        }
         // After the hold, so a chat that can't start (its screen closing) still lets it go.
         job.invokeOnCompletion {
+            admitted?.cancel()
             VoiceChats.ended(job)
-            if (chatJob === job || chatJob == null) held = false
+            if (chatJob === job || chatJob == null) {
+                held = false
+                // If cancelled before the coroutine body ran, its finally block never executes; reset to Off here.
+                if (_chat.value.phase != VoicePhase.Off) {
+                    _chat.update { VoiceChatState(error = it.error.takeUnless { stoppedByUser }) }
+                }
+            }
             // The call service is one for all: up while a chat is on, here or on another screen, and let go once none
             // is, by whichever ends last, whether or not it's still this screen's newest.
-            if (!VoiceChats.on) keepAlive?.release()
+            if (ownsKeepAlive || !VoiceChats.on) keepAlive?.release()
+            onEnded()
         }
         job.start()
+        return true
     }
 
     /** Desktop's chained voice chat: listen, send what you said, read the reply aloud, until it ends. */
@@ -515,7 +645,7 @@ class VoiceController(
                 val mayOpenQuestion = openingExistingQuestion || !session.usesCanonicalControls()
                 openingExistingQuestion = false
                 val turn = async {
-                    val reply = ChatSession.ManualReply()
+                    val reply = ChatSession.ManualReply(beforeWakePrompt)
                     try {
                         converseOnce(session, gateway, profile, MANUAL_TALK, null, manualReply = reply, mayOpenQuestion = mayOpenQuestion)
                     } finally {
@@ -579,6 +709,8 @@ class VoiceController(
     /** Talk is Ready: record the next request (the Mic button, or the earphones). */
     fun talk() {
         if (_chat.value.phase == VoicePhase.Ready && chatJob?.isActive == true) {
+            // A press by hand records as Talk does, whatever a wake phrase asked for before.
+            wakeEndMs = null
             talkPresses?.trySend(Unit)
         }
     }
@@ -602,8 +734,13 @@ class VoiceController(
      */
     private suspend fun startLive(session: ChatSession, gateway: GatewayUrl, profile: String?, opener: CallReason?, onConnectionResult: suspend () -> Unit): Boolean {
         val calls = liveCalls ?: return false
+        // A live call has no recording for a wake phrase's quiet spell to end, and the wake phrase's recognizer
+        // lets go of the microphone before the call opens it.
+        wakeEndMs = null
+        VoiceMedia.wakeReleased()
         val status = audio.voiceLiveStatus(gateway, profile)
         if (status !is ApiResult.Success || !status.value.live) return false
+        if (beforeWakeLive?.invoke() == false) return false
         val call = calls.create() ?: return false
         // What's said in the call is the newer input: no earlier Talk request's later final is read after it.
         latestVoiceReplies?.otherInput()
@@ -621,6 +758,7 @@ class VoiceController(
             recording = recording,
             // Only those read for the same sign-in as this call's own recording.
             earlier = recording?.opening(earlier).orEmpty(),
+            onStarted = onWakeLiveStarted,
         )
         live = conversation
         var error: String? = null
@@ -682,10 +820,17 @@ class VoiceController(
     }
 
     fun stopChat() {
+        wakeEndMs = null
         stoppedByUser = true
         chatJob?.cancel()
         chatJob = null
         chainedAudio?.let { chainedAudio = null; it() }
+    }
+
+    /** Hidden End is terminal, even while the coroutine/native recorder still has cleanup to do. */
+    internal fun stopBackgroundTalk() {
+        stopChat()
+        _chat.value = VoiceChatState()
     }
 
     /** Cuts the reply being read aloud and listens again. */
@@ -737,6 +882,7 @@ class VoiceController(
             is Heard.Words -> heard.text.also { if (isVoiceStopCommand(it)) return Turn.End }
         }
 
+        currentCoroutineContext().ensureActive()
         _chat.update { it.copy(phase = VoicePhase.Thinking, caption = transcript.trim(), captionIsVoice = false) }
         voiceRequest(session, gateway, profile)
         val sentAt = session.state.value.messages.size
@@ -1100,14 +1246,22 @@ class VoiceController(
             // Talk records only on a press.
             awaitTalk()
             if (!allowed()) return Heard.Broken
+            // A request the wake phrase started ends on its own quiet spell; then the chat is Ready as ever.
+            val wakeOrTalk = wakeEndMs?.let { end ->
+                wakeEndMs = null
+                VoiceActivity(speechLevel = activity.speechLevel, silenceMs = end, idleMs = WAKE_IDLE_MS, maxMs = Long.MAX_VALUE)
+            } ?: activity
             _chat.update { it.copy(phase = VoicePhase.Listening, level = 0f, hearing = false) }
             // Muted: the microphone stays shut until it's unmuted, between turns and for a question asked aloud alike.
             _chat.first { !it.muted }
             val recording = try {
                 unlessMuted({ null }) {
                     if (!allowed()) return@unlessMuted null
+                    // The wake phrase's recognizer lets go of the microphone first.
+                    VoiceMedia.wakeReleased()
+                    if (beforeWakeCapture?.invoke() == false) return@unlessMuted null
                     recorder.record(
-                        activity,
+                        wakeOrTalk,
                         onLevel = { level ->
                             // Send asked for before the recorder started, which forgets it then.
                             if (talkSend) recorder.finish()
@@ -1122,7 +1276,7 @@ class VoiceController(
                 _chat.update { it.copy(error = e.message ?: getString(Res.string.voice_error_microphone)) }
                 return Heard.Broken
             }
-            if (!allowed()) return Heard.Broken
+            if (!allowed() || beforeWakeCapture?.invoke() == false) return Heard.Broken
             // Cut off by Mute: the sentence is dropped, and it listens afresh once unmuted.
             if (recording == null) continue
             if (!recording.heardSpeech) return talkSilence()
@@ -1464,6 +1618,7 @@ class VoiceController(
         // Another screen's or window's reading stops: the player and its Pause are one for all, and so is the hold.
         Readings.current?.takeIf { it !== this }?.stopReading()
         Readings.current = this
+        VoiceChats.readingChanged()
         // Started from the screen, so Herald is in sight.
         away = false
         _reading.value = ReadAloudState(key)
@@ -1530,7 +1685,10 @@ class VoiceController(
 
     /** Lets the hold go if this controller took it: the keep-alive is the app's, and another screen's reading may hold it. */
     private fun releaseReading() {
-        if (Readings.current === this) Readings.current = null
+        if (Readings.current === this) {
+            Readings.current = null
+            VoiceChats.readingChanged()
+        }
         if (!readingHeld) return
         readingHeld = false
         readAloudKeepAlive?.release()
@@ -1569,7 +1727,7 @@ class VoiceController(
         val device = deviceDictation?.takeIf { engine == DictationEngine.Device && it.available() }
         dictating = device
         dictationFinished = false
-        dictationJob = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 if (device != null) {
                     val text = try {
@@ -1622,6 +1780,10 @@ class VoiceController(
                 _dictation.value = DictationState(error = e.message ?: getString(Res.string.voice_error_microphone))
             }
         }
+        dictationJob = job
+        VoiceChats.dictationStarted(job)
+        job.invokeOnCompletion { VoiceChats.dictationEnded(job) }
+        job.start()
     }
 
     fun finishDictation() {
@@ -1659,6 +1821,8 @@ class VoiceController(
          * microphone lets go within a frame of the cancel, so what's still slow then is a socket closing.
          */
         const val WIND_DOWN_MS = 2_000L
+        /** Bounded wait for the platform foreground service to acknowledge foreground admission on background Talk. */
+        const val BACKGROUND_ADMISSION_TIMEOUT_MS = 5_000L
         /** Holds nobody talked through before the rest of a reply plays without listening over it. */
         const val MAX_ECHO_HOLDS = 2
         /** Times a question is asked before it's left for the screen. */
@@ -1688,16 +1852,44 @@ private object Readings {
  * speak for another. All on the main thread, as the voice chat is.
  */
 internal object VoiceChats {
-    private class Chat(val job: Job, val owner: Any, val stop: () -> Unit)
+    private class Chat(val job: Job, val owner: VoiceController, val manual: Boolean, val hidden: Boolean, val stop: () -> Unit)
 
     private val running = MutableStateFlow(emptyList<Chat>())
+    private val dictations = MutableStateFlow(emptyList<Job>())
+    private val _changes = MutableStateFlow(0L)
 
-    fun started(job: Job, owner: Any, stop: () -> Unit) = running.update { it + Chat(job, owner, stop) }
+    /** Increments whenever an app-wide voice chat, dictation, or Read aloud session starts or stops. */
+    val changes: StateFlow<Long> = _changes.asStateFlow()
 
-    fun ended(job: Job) = running.update { chats -> chats.filterNot { it.job === job } }
+    fun started(job: Job, owner: VoiceController, manual: Boolean = false, hidden: Boolean = false, stop: () -> Unit) {
+        running.update { it + Chat(job, owner, manual, hidden, stop) }
+        _changes.update { it + 1 }
+    }
+
+    fun ended(job: Job) {
+        running.update { chats -> chats.filterNot { it.job === job } }
+        _changes.update { it + 1 }
+    }
 
     /** Chats that didn't let go in time: stuck, so no later chat waits on them. */
-    fun forget(jobs: List<Job>) = running.update { chats -> chats.filterNot { chat -> !chat.job.isCompleted && jobs.any { it === chat.job } } }
+    fun forget(jobs: List<Job>) {
+        running.update { chats -> chats.filterNot { chat -> !chat.job.isCompleted && jobs.any { it === chat.job } } }
+        _changes.update { it + 1 }
+    }
+
+    fun dictationStarted(job: Job) {
+        dictations.update { it + job }
+        _changes.update { it + 1 }
+    }
+
+    fun dictationEnded(job: Job) {
+        dictations.update { list -> list.filterNot { it === job } }
+        _changes.update { it + 1 }
+    }
+
+    fun readingChanged() {
+        _changes.update { it + 1 }
+    }
 
     private class Quiet(val owner: Any, val quiet: () -> Unit)
 
@@ -1718,6 +1910,24 @@ internal object VoiceChats {
      * up for good.
      */
     val on: Boolean get() = running.value.any { !it.job.isCancelled && !it.job.isCompleted }
+
+    private val manualChat: Chat?
+        get() = running.value.lastOrNull {
+            it.manual && !it.job.isCancelled && !it.job.isCompleted &&
+                it.owner.chat.value.manual && it.owner.chat.value.phase != VoicePhase.Off
+        }
+
+    /** The active manual Talk controller anywhere in the app (foreground screen or background owner), or null. */
+    val activeManual: VoiceController? get() = manualChat?.owner
+
+    /** The active manual controller only if it owns a hidden-started turn. */
+    val activeBackgroundTalk: VoiceController? get() = manualChat?.takeIf { it.hidden }?.owner
+
+    /** True while any dictation is recording or transcribing. */
+    val dictating: Boolean get() = dictations.value.any { !it.isCancelled && !it.isCompleted }
+
+    /** True while any Read aloud session is active. */
+    val reading: Boolean get() = Readings.current?.reading?.value?.key != null
 
     /**
      * Ends every chat [owner] doesn't run ([stop]) and quiets the other screens' dictation and Read aloud ([quietWith]),

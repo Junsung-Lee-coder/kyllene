@@ -92,8 +92,11 @@ val uiModule = module {
             get(), get(), get(),
             enabled = { settings.value?.readBackgroundCompletions == true },
             account = { accounts.owner(it) },
-            mediaBusy = VoiceMedia.busy,
+            // The wake phrase's recognizer counts as a voice it waits for, and its own reading as one the wake phrase
+            // waits for: one gate for both.
+            mediaBusy = VoiceMedia.busyForLateReading,
             watchAccount = accounts::freshOwner,
+            onReading = VoiceMedia::lateReading,
         )
     }
     viewModelOf(::SettingsViewModel)

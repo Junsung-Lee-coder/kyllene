@@ -103,7 +103,8 @@ class LatestVoiceRepliesTest {
     @kotlin.concurrent.Volatile private var enabled = true
     private val outcomes = MutableStateFlow<List<LatestVoiceReplies.Outcome>>(emptyList())
 
-    private suspend fun TestScope.rig(history: String? = null, held: Boolean = false): Rig {
+    /** [watchesMedia] off: the reader sees no one busy, so only the claim it shares with the wake phrase can hold it back. */
+    private suspend fun TestScope.rig(history: String? = null, held: Boolean = false, watchesMedia: Boolean = true): Rig {
         val gateway = Gateway().apply { this.history = history }
         val socket = Socket()
         val session = talkSession(gateway, socket)
@@ -121,8 +122,10 @@ class LatestVoiceRepliesTest {
                 }
                 account
             },
-            mediaBusy = VoiceMedia.busy,
-            onOutcome = { outcomes.value = outcomes.value + it })
+            // As the app wires it: the wake phrase's recognizer is a voice it waits for, and it says while it reads.
+            mediaBusy = if (watchesMedia) VoiceMedia.busyForLateReading else MutableStateFlow(false),
+            onOutcome = { outcomes.value = outcomes.value + it },
+            onReading = VoiceMedia::lateReading)
         val voice = VoiceController(
             gateway.audio, Recorder(), Player(), backgroundScope, backgroundScope, keepAlive = KeepAlive(),
             speechStreams = { _, _ -> null }, liveCalls = LiveCalls { null }, latestVoiceReplies = reader,
@@ -317,6 +320,68 @@ class LatestVoiceRepliesTest {
         assertEquals(LatestVoiceReplies.Outcome.Silenced, outcome(2).last(), "outcomes: ${outcomes.value}")
         assertEquals(0, r.readerPlayer.played.value, "a clip was handed to the player after the text")
         assertNull(r.reader.armedChat)
+    }
+
+    @Test
+    fun aLaterFinalIsNotReadWhileTheWakePhraseListensAndIsReadOnceItLetsGo() = runTest {
+        val r = rig()
+        r.speakAndLeave()
+        assertFalse(VoiceMedia.busy.value, "another voice holds the media in this test process")
+        // The wake phrase's window is open: its recognizer has the microphone.
+        assertTrue(VoiceMedia.wakeHolds(true), "fixture: nothing else holds the media in this test process")
+        try {
+            r.wake("15 minutes have passed.")
+            quiet()
+            assertEquals(0, r.readerPlayer.played.value, "a later final was read while the wake phrase listened")
+            assertEquals(listOf("Set."), r.gateway.speakBodies.value)
+            assertTrue(outcomes.value.isEmpty(), "it waits for the recognizer, as for any voice: ${outcomes.value}")
+        } finally {
+            VoiceMedia.wakeHolds(false)
+        }
+        // The window over, the recognizer has let go: read, once.
+        assertEquals(listOf(LatestVoiceReplies.Outcome.Phone), outcome(1))
+        assertEquals(listOf("Set.", "15 minutes have passed."), r.gateway.speakBodies.value)
+        assertTrue(r.readerPlayer.played.value > 0)
+    }
+
+    @Test
+    fun whileALaterFinalIsReadItHasTheSpeakerSoTheWakePhraseDoesNotListen() = runTest {
+        val r = rig(held = true)
+        val speech = r.speech!!
+        r.speakAndLeave()
+        assertFalse(VoiceMedia.busy.value, "another voice holds the media in this test process")
+        assertFalse(VoiceMedia.busyNow())
+
+        // A later final comes and its reading begins: its first clip is being fetched.
+        r.wake("15 minutes have passed.")
+        withContext(Dispatchers.Default) { withTimeout(10_000) { speech.entered.await() } }
+        assertTrue(VoiceMedia.busy.value, "the wake phrase's window would open over the reading")
+        assertTrue(VoiceMedia.busyNow(), "a wake phrase heard just now would start over the reading")
+        assertFalse(VoiceMedia.busyForLateReading.value, "the reading would take itself for another voice and stop")
+
+        speech.release.complete(Unit)
+        assertEquals(listOf(LatestVoiceReplies.Outcome.Phone), outcome(1))
+        assertTrue(r.readerPlayer.played.value > 0)
+        // Read: the speaker is free again, which is what the wake phrase's cooldown counts from.
+        withContext(Dispatchers.Default) { withTimeout(10_000) { VoiceMedia.busy.first { !it } } }
+        assertFalse(VoiceMedia.busyNow())
+    }
+
+    @Test
+    fun aReadingThatCannotTakeTheMediaFromTheWakePhraseStartsNoPlayerAndFetchesNoClip() = runTest {
+        val r = rig(watchesMedia = false)
+        r.speakAndLeave()
+        // The wake phrase's recognizer has the media, and nothing this reader watches says so.
+        assertTrue(VoiceMedia.wakeHolds(true), "fixture: nothing else holds the media in this test process")
+        try {
+            r.wake("15 minutes have passed.")
+            assertEquals(listOf(LatestVoiceReplies.Outcome.Refused), outcome(1))
+            assertEquals(0, r.readerPlayer.played.value, "a later final was read over the wake phrase's recognizer")
+            assertEquals(listOf("Set."), r.gateway.speakBodies.value)
+            assertFalse(VoiceMedia.busy.value, "a reading that never began says it has the speaker")
+        } finally {
+            VoiceMedia.wakeHolds(false)
+        }
     }
 
     @Test

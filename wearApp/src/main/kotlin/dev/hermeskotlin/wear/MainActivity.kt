@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
         val capture = recognitionCapture
         recognitionGeneration = null
         recognitionCapture = null
+        app.wake.externalRecognizerFinished()
         if (capture != null) {
             if (result.resultCode != RESULT_OK || said.isNullOrEmpty()) app.link.endTalkCapture(capture)
             else {
@@ -88,7 +89,7 @@ class MainActivity : ComponentActivity() {
         permissionDefault = null
         callPermissionPending = false
         if (granted) {
-            if (pending) completeInput(inputGeneration) { app.link.startCall(target) }
+            if (pending) completeInput(inputGeneration) { launchCall(target) }
         } else listening.value = Listening(error = NEEDS_MICROPHONE)
     }
 
@@ -130,6 +131,9 @@ class MainActivity : ComponentActivity() {
                 listening.value = Listening()
             }
         }
+        // The wake phrase starts here while the app shows, and doesn't listen over the app's own recording.
+        app.wake.inApp = wakeStart
+        lifecycleScope.launch { listening.collect { app.wake.appRecording.value = it.recording } }
         // A call keeps the screen on: with it off, the activity stops, and the call with it.
         lifecycleScope.launch {
             app.link.call.collect { call ->
@@ -150,6 +154,42 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         app.callDisplay.refresh()
+        app.wake.appShown()
+    }
+
+    override fun onDestroy() {
+        if (app.wake.inApp === wakeStart) app.wake.inApp = null
+        app.wake.appRecording.value = false
+        super.onDestroy()
+    }
+
+    /**
+     * The wake phrase was heard with the app showing, and its recognizer has let go of the microphone (allowed
+     * already: it only listens then, so nothing is asked here). As the mic: a live call with Talk live on and the
+     * gateway live, else one recorded request that ends on the wake setting's quiet spell ([endMs]).
+     */
+    private val wakeStart: (Int) -> Unit = { endMs -> wake(endMs) }
+
+    private fun wake(endMs: Int) {
+        if (recordingJob?.isActive == true || recognitionGeneration != null || app.link.call.value?.active == true) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        defaultCallJob?.cancel()
+        permissionDefault = null
+        callPermissionPending = false
+        callGeneration = null
+        defaultCallJob = lifecycleScope.launch {
+            if (!ready()) return@launch
+            inputGeneration = app.link.profileReset.value
+            if (app.link.liveVoice.value && app.store.live.value) {
+                app.link.dismissCall()
+                listening.value = Listening()
+                startOwnedCall()
+            } else {
+                // Nothing of the last reply may play while it records.
+                app.link.quiet()
+                record(endMs.toLong())
+            }
+        }
     }
 
     private val notificationsAllowed = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -180,7 +220,7 @@ class MainActivity : ComponentActivity() {
         app.link.dismissCall()
         listening.value = Listening()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            app.link.startCall()
+            launchCall()
         } else {
             callMicrophone.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -188,13 +228,32 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        app.wake.appHidden()
         // Out of sight, a recording or a call would go on hearing the room.
         recordingJob?.cancel()
         if (!isChangingConfigurations) {
             defaultCallJob?.cancel()
             permissionDefault = null
             callPermissionPending = false
-            app.link.endCall()
+            app.link.endForegroundCall()
+        }
+    }
+
+    private fun launchCall(target: String? = null) {
+        defaultCallJob?.cancel()
+        defaultCallJob = lifecycleScope.launch {
+            lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.STARTED) }
+            startOwnedCall(target)
+        }
+    }
+
+    private suspend fun startOwnedCall(target: String? = null) {
+        val lease = app.wake.acquireForegroundMic() ?: return
+        try {
+            if (app.link.call.value?.active == true || !app.wake.allowed()) return
+            app.link.startCall(target)
+        } finally {
+            lease.close()
         }
     }
 
@@ -207,6 +266,8 @@ class MainActivity : ComponentActivity() {
         defaultCallJob = lifecycleScope.launch {
             if (!ready()) return@launch
             callGeneration = app.link.profileReset.value
+            // Resolving the shortcut changes selection and can hang up a call; don't use it over an active wake call.
+            if (app.link.hasWakeCall) return@launch
             val target = try { app.link.resolveDefaultCall() } catch (e: CancellationException) {
                 if (e !is kotlinx.coroutines.TimeoutCancellationException) throw e
                 listening.value = Listening(error = WatchLine.Res(R.string.wear_phone_no_answer))
@@ -218,7 +279,7 @@ class MainActivity : ComponentActivity() {
             // No live voice there: the tile still talks to the target, one spoken ask at a time.
             if (!target.live) return@launch listen()
             if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                app.link.startCall(target.requestId)
+                startOwnedCall(target.requestId)
             } else {
                 permissionDefault = target.requestId
                 callPermissionPending = true
@@ -242,7 +303,7 @@ class MainActivity : ComponentActivity() {
             app.link.dismissCall()
             listening.value = Listening()
             if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                app.link.startCall()
+                startOwnedCall()
             } else {
                 callPermissionPending = true
                 callMicrophone.launch(Manifest.permission.RECORD_AUDIO)
@@ -266,25 +327,34 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun listen() {
-        // Nothing of the last reply may play while the recognizer listens.
-        app.link.quiet()
-        // The watch's speech recognizer, straight to listening: talking is what the mic is for.
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            .putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.wear_ask_hermes))
-        if (intent.resolveActivity(packageManager) != null) {
-            try {
-                recognitionGeneration = app.link.profileReset.value
-                recognitionCapture = app.link.beginTalkCapture()
-                recognize.launch(intent)
-                return
-            } catch (_: ActivityNotFoundException) {
-                // Listed but gone: record instead.
-                recognitionGeneration = null
-                recognitionCapture?.let(app.link::endTalkCapture)
-                recognitionCapture = null
+    private suspend fun listen() {
+        val lease = app.wake.acquireForegroundMic() ?: return
+        var handedToRecognizer = false
+        try {
+            if (app.link.call.value?.active == true) return
+            // Nothing of the last reply may play while the recognizer listens.
+            app.link.quiet()
+            // The watch's speech recognizer, straight to listening: talking is what the mic is for.
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_PROMPT, getString(R.string.wear_ask_hermes))
+            if (intent.resolveActivity(packageManager) != null) {
+                try {
+                    recognitionGeneration = app.link.profileReset.value
+                    recognitionCapture = app.link.beginTalkCapture()
+                    recognize.launch(intent)
+                    app.wake.externalRecognizerStarted(lease)
+                    handedToRecognizer = true
+                    return
+                } catch (_: ActivityNotFoundException) {
+                    // Listed but gone: record instead.
+                    recognitionGeneration = null
+                    recognitionCapture?.let(app.link::endTalkCapture)
+                    recognitionCapture = null
+                }
             }
+        } finally {
+            if (!handedToRecognizer) lease.close()
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             record()
@@ -293,19 +363,35 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @Suppress("MissingPermission") // listen() checks it first.
-    private fun record() {
+    /** [silenceMs]: a wake-started request's quiet spell; null keeps the ask's own. */
+    @Suppress("MissingPermission") // listen() and wake() check it first.
+    private fun record(silenceMs: Long? = null) {
         if (recordingJob?.isActive == true) return
         val generation = app.link.profileReset.value
         listening.value = Listening(recording = true)
         recordingJob = lifecycleScope.launch {
-            val capture = app.link.beginTalkCapture()
+            val lease = app.wake.acquireForegroundMic()
+            if (lease == null) {
+                listening.value = Listening()
+                return@launch
+            }
             try {
-                recordAsk(listening, generation, { app.link.profileReset.value }, recorder::record) { audio ->
-                    app.link.askRecorded(audio, WatchRecorder.MIME_TYPE, capture)
+                if (!app.wake.allowed() || app.link.call.value?.active == true) {
+                    listening.value = Listening()
+                    return@launch
+                }
+                val take: suspend ((Float) -> Unit) -> ByteArray? =
+                    if (silenceMs == null) recorder::record else { onLevel -> recorder.record(onLevel, silenceMs) }
+                val capture = app.link.beginTalkCapture()
+                try {
+                    recordAsk(listening, generation, { app.link.profileReset.value }, take) { audio ->
+                        app.link.askRecorded(audio, WatchRecorder.MIME_TYPE, capture)
+                    }
+                } finally {
+                    app.link.endTalkCapture(capture)
                 }
             } finally {
-                app.link.endTalkCapture(capture)
+                lease.close()
             }
         }
     }

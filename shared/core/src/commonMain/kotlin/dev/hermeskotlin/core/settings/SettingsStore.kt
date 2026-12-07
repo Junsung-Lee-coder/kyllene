@@ -1,5 +1,7 @@
 package dev.hermeskotlin.core.settings
 
+import dev.hermeskotlin.wearlink.WakeEndSilence
+
 import dev.hermeskotlin.core.bots.SidebarMode
 import dev.hermeskotlin.core.gateway.GatewayUrl
 import dev.hermeskotlin.core.network.HermesJson
@@ -120,6 +122,23 @@ data class AppSettings(
     // In-memory authority, never serialized. A rapid off/on still revokes older Watch asks.
     @kotlinx.serialization.Transient
     internal val readBackgroundRevision: Long = 0,
+    /**
+     * The phone's and the watch's wake phrase, each off until turned on. Heard in the device's one short window
+     * while the app is on screen, a phrase starts a live call (that device's Live on) or one request; it's never the
+     * request itself.
+     */
+    val phoneWake: Boolean = false,
+    /**
+     * The phone's wake phrase also listens in its short window when the screen turns on while the app is out of sight,
+     * using an on-device recognizer and a microphone foreground service armed while the app was visible. Defaults off;
+     * toggling it never turns [phoneWake] on. Local to this phone.
+     */
+    val phoneWakeBackground: Boolean = false,
+    val watchWake: Boolean = false,
+    /** The phrases, space-separated, as saved ([WakePhrases.normalize]); empty is none, and neither device listens. Both devices. */
+    val wakePhrases: String = "",
+    /** A quiet spell this long ends a request a wake phrase started (0.5–10 s); Talk's own recordings aren't affected. */
+    val wakeEndSilenceMs: Int = WakeEndSilence.DEFAULT_MS,
     /** What tapping Send does while a reply is running; a long press on Send picks another for one message. */
     val runningSend: RunningSend = RunningSend.Steer,
     /**
