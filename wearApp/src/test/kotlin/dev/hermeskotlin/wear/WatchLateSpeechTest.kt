@@ -358,14 +358,15 @@ class WatchLateSpeechTest {
      * The hidden recorder, told to [link] as the app's wake tells its own: it doesn't open over a voice that sounds or
      * is awaited, and the link knows of the request it holds until that is sent or dropped.
      */
-    private fun hiddenRecorder(link: WatchLink, recording: CompletableDeferred<ByteArray?>): WatchBackgroundCommandOwner {
+    private fun hiddenRecorder(link: WatchLink, recording: CompletableDeferred<ByteArray?>,
+                               synchronize: suspend () -> Boolean = { true }): WatchBackgroundCommandOwner {
         val store = ReflectionHelpers.getField<WatchStore>(link, "store")
         store.phoneScope = WatchScope("https://gateway.example", "personal")
         store.setWake(WatchWakeSettings(enabled = true, phrases = "nova"))
         store.setBackgroundWake(true)
         val hidden = WatchBackgroundCommandOwner(
             store = store,
-            synchronizeProfile = { true },
+            synchronizeProfile = synchronize,
             profileReset = { 0L },
             liveVoice = { false },
             callActive = { false },
@@ -494,6 +495,28 @@ class WatchLateSpeechTest {
         assertEquals(listOf(true), guardWhileSaid, "the guard let go while the watch's own voice was saying the reply")
         assertFalse(player.speaking.value)
         assertFalse(link.wakeTurnBusy(), "hidden wake stayed shut after the watch's own voice had ended")
+        assertFalse(hidden.pending.value)
+    }
+
+    @Test fun anOwnVoiceThatStartsUpWhileHiddenWakeStillChecksThePhoneKeepsTheRecorderFromOpening() {
+        val link = replyReceiver()
+        val phoneChecked = CompletableDeferred<Boolean>()
+        val hidden = hiddenRecorder(link, CompletableDeferred<ByteArray?>()) { phoneChecked.await() }
+        link.immediate(ReplySpeech.Coming, seq = 1)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        // Hidden wake has heard its phrase and is checking the phone's profile before it records.
+        scope.launch { hidden.dispatch(scope, 2_000) }
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(hidden.pending.value, "fixture: still checking, nothing is recorded yet")
+        // Meanwhile the phone says the gateway's voice failed, and the watch's own voice starts up.
+        link.immediate(ReplySpeech.Unavailable, seq = 2, text = "Set.")
+        val engine = shadowOf(assertNotNull(ShadowTextToSpeech.getLastTextToSpeechInstance()))
+        phoneChecked.complete(true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(hidden.pending.value, "the hidden recorder opened while the watch's own voice was starting up")
+        engine.onInitListener.onInit(TextToSpeech.SUCCESS)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("Set.", engine.lastSpokenText)
         assertFalse(hidden.pending.value)
     }
 
